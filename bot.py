@@ -1,0 +1,544 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import secrets
+import smtplib
+from datetime import date, datetime, timedelta
+from email.message import EmailMessage
+from email.utils import formataddr
+from html import escape
+from zoneinfo import ZoneInfo
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+    Message
+)
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from sqlalchemy import select, delete
+from sqlalchemy.exc import IntegrityError
+
+from config import settings
+from db import (
+    SessionLocal, User, Service, ServiceType, MailingSubscription,
+    TelegramBinding, TelegramLinkCode, TelegramReminderDelivery,
+    init_bot_tables, get_linked_user
+)
+
+logging.basicConfig(
+    level=getattr(logging, "INFO", logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("freedom-fdm-bot")
+router = Router()
+
+class LinkFlow(StatesGroup):
+    waiting_email = State()
+    waiting_code = State()
+
+def code_digest(telegram_id: int, code: str) -> str:
+    return hashlib.sha256(f"{telegram_id}:{code}".encode("utf-8")).hexdigest()
+
+def send_email(to: str, subject: str, body: str) -> None:
+    if not settings.smtp_host or not settings.smtp_from:
+        raise RuntimeError("SMTP не настроен в окружении Telegram-бота")
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = formataddr((settings.smtp_from_name, settings.smtp_from))
+    msg["To"] = to
+    msg.set_content(body)
+    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=20) as server:
+        if settings.smtp_use_tls:
+            server.starttls()
+        if settings.smtp_user:
+            server.login(settings.smtp_user, settings.smtp_password)
+        server.send_message(msg)
+
+def main_menu(is_admin: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text="📋 Все сервисы", callback_data="services:0"),
+         InlineKeyboardButton(text="⚠️ Просроченные", callback_data="services:overdue")],
+        [InlineKeyboardButton(text="📅 Ближайшие сроки", callback_data="services:upcoming"),
+         InlineKeyboardButton(text="🔔 Мои подписки", callback_data="subscriptions")],
+        [InlineKeyboardButton(text="👤 Мой профиль", callback_data="profile")],
+    ]
+    if is_admin:
+        rows.append([InlineKeyboardButton(text="🛠 Управление в FDM", url="https://fdm.freedom1.ru/admin/users")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def get_user(telegram_id: int) -> User | None:
+    with SessionLocal() as db:
+        return get_linked_user(db, telegram_id)
+
+def is_admin(user: User) -> bool:
+    return bool(user.is_admin and user.email.strip().lower() in settings.configured_admin_emails)
+
+def service_query(db, mode: str):
+    today = datetime.now(ZoneInfo(settings.app_timezone)).date()
+    stmt = select(Service, ServiceType).join(ServiceType, Service.service_type_id == ServiceType.id)
+    if mode == "overdue":
+        stmt = stmt.where(Service.is_active.is_(True), Service.is_completed.is_(False),
+                          Service.next_service_date < today)
+    elif mode == "upcoming":
+        stmt = stmt.where(Service.is_active.is_(True), Service.is_completed.is_(False),
+                          Service.next_service_date >= today,
+                          Service.next_service_date <= today + timedelta(days=45))
+    elif mode == "completed":
+        stmt = stmt.where(Service.is_completed.is_(True))
+    else:
+        stmt = stmt.where(Service.is_active.is_(True))
+    return stmt.order_by(Service.next_service_date, Service.organization)
+
+def service_text(service: Service, kind: ServiceType) -> str:
+    today = datetime.now(ZoneInfo(settings.app_timezone)).date()
+    days = (service.next_service_date - today).days
+    if service.is_completed:
+        status = f"✅ Выполнено {service.completion_date:%d.%m.%Y}" if service.completion_date else "✅ Выполнено"
+    elif days < 0:
+        status = f"🔴 Просрочено на {-days} дн."
+    elif days == 0:
+        status = "🟠 Срок сегодня"
+    else:
+        status = f"🟢 Осталось {days} дн."
+    return (
+        f"<b>{escape(service.organization)}</b>\n"
+        f"Тип: {escape(kind.name)}\n"
+        f"Следующее обслуживание: <b>{service.next_service_date:%d.%m.%Y}</b>\n"
+        f"{status}\n"
+        f"Ответственный: {escape(service.contact_name or '—')}\n"
+        f"Расположение: {escape(service.location or '—')}\n"
+        f"Отдел: {escape(service.department or '—')}\n"
+        f"Комментарий: {escape(service.notes or '—')}\n"
+        f"ID: <code>{service.id}</code>"
+    )
+
+async def show_services(target: Message | CallbackQuery, mode: str, page: int = 0):
+    with SessionLocal() as db:
+        rows = db.execute(service_query(db, mode)).all()
+        total = len(rows)
+        page_size = 8
+        selected = rows[page * page_size:(page + 1) * page_size]
+        if not selected:
+            text = "Сервисов по этому фильтру не найдено."
+            markup = main_menu()
+        else:
+            title = {"overdue": "⚠️ <b>Просроченные сервисы</b>",
+                     "upcoming": "📅 <b>Ближайшие сроки (45 дней)</b>",
+                     "completed": "✅ <b>Завершённые сервисы</b>"}.get(mode, "📋 <b>Реестр сервисов</b>")
+            lines = [title, f"Найдено: {total}", ""]
+            buttons = []
+            for service, kind in selected:
+                days = (service.next_service_date - datetime.now(ZoneInfo(settings.app_timezone)).date()).days
+                date_label = "просрочено" if days < 0 and not service.is_completed else service.next_service_date.strftime("%d.%m.%Y")
+                lines.append(f"• <b>{escape(service.organization)}</b> — {escape(kind.name)} · {date_label}")
+                buttons.append([InlineKeyboardButton(
+                    text=f"Открыть: {service.organization[:45]}",
+                    callback_data=f"service:{service.id}"
+                )])
+            nav = []
+            if page > 0:
+                nav.append(InlineKeyboardButton(text="← Назад", callback_data=f"services:{mode}:{page-1}"))
+            if (page + 1) * page_size < total:
+                nav.append(InlineKeyboardButton(text="Далее →", callback_data=f"services:{mode}:{page+1}"))
+            if nav:
+                buttons.append(nav)
+            buttons.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="menu")])
+            text = "\n".join(lines)
+            markup = InlineKeyboardMarkup(inline_keyboard=buttons)
+    if isinstance(target, CallbackQuery):
+        await target.message.edit_text(text, reply_markup=markup)
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=markup)
+
+@router.message(CommandStart())
+async def start(message: Message, state: FSMContext):
+    await state.clear()
+    user = get_user(message.from_user.id)
+    if user:
+        await message.answer(
+            f"Здравствуйте, {escape(user.full_name or user.email)}!\n"
+            "Вы подключены к Freedom FDM.",
+            reply_markup=main_menu(is_admin(user)),
+        )
+        return
+    await state.set_state(LinkFlow.waiting_email)
+    await message.answer(
+        "Добро пожаловать в <b>Freedom FDM</b>.\n\n"
+        "Для подключения укажите email, который зарегистрирован на сайте. "
+        "Я отправлю на него одноразовый код подтверждения."
+    )
+
+@router.message(Command("menu"))
+async def menu_command(message: Message):
+    user = get_user(message.from_user.id)
+    if not user:
+        await message.answer("Сначала подключите аккаунт: /start")
+        return
+    await message.answer("Главное меню Freedom FDM:", reply_markup=main_menu(is_admin(user)))
+
+@router.message(Command("unlink"))
+async def unlink_command(message: Message, state: FSMContext):
+    await state.clear()
+    with SessionLocal() as db:
+        binding = db.scalar(select(TelegramBinding).where(
+            TelegramBinding.telegram_id == message.from_user.id))
+        if not binding:
+            await message.answer("Аккаунт Telegram не привязан.")
+            return
+        db.delete(binding)
+        db.commit()
+    await message.answer("Привязка Telegram удалена. Для повторного подключения используйте /start.")
+
+@router.message(LinkFlow.waiting_email)
+async def receive_email(message: Message, state: FSMContext):
+    email = (message.text or "").strip().lower()
+    if len(email) > 320 or email.count("@") != 1 or "." not in email.rsplit("@", 1)[-1]:
+        await message.answer("Укажите корректный email.")
+        return
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.email == email, User.is_active.is_(True)))
+        if not user:
+            await message.answer("Активная учётная запись с таким email не найдена. Проверьте адрес или обратитесь к администратору.")
+            return
+        existing = db.scalar(select(TelegramBinding).where(TelegramBinding.user_id == user.id))
+        if existing and existing.telegram_id != message.from_user.id:
+            await message.answer("Эта учётная запись уже привязана к другому Telegram. Сначала удалите старую привязку через администратора.")
+            return
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        item = db.scalar(select(TelegramLinkCode).where(TelegramLinkCode.email == email))
+        if item is None:
+            item = TelegramLinkCode(email=email, telegram_id=message.from_user.id,
+                code_hash=code_digest(message.from_user.id, code),
+                expires_at=datetime.utcnow() + timedelta(minutes=settings.link_code_ttl_minutes),
+                attempts=0)
+            db.add(item)
+        else:
+            item.telegram_id = message.from_user.id
+            item.code_hash = code_digest(message.from_user.id, code)
+            item.expires_at = datetime.utcnow() + timedelta(minutes=settings.link_code_ttl_minutes)
+            item.attempts = 0
+        db.commit()
+    try:
+        await asyncio.to_thread(send_email, email, "Код привязки Telegram — Freedom FDM",
+            f"Код подтверждения: {code}\n\nСрок действия: {settings.link_code_ttl_minutes} минут.\n"
+            "Если вы не запрашивали привязку Telegram, просто проигнорируйте это письмо.")
+    except Exception:
+        log.exception("Failed to send Telegram link code to %s", email)
+        await message.answer("Не удалось отправить письмо. Попробуйте позже или обратитесь к администратору.")
+        return
+    await state.update_data(email=email)
+    await state.set_state(LinkFlow.waiting_code)
+    await message.answer("Код отправлен на указанную почту. Введите 6 цифр. Код действует ограниченное время.")
+
+@router.message(LinkFlow.waiting_code)
+async def receive_code(message: Message, state: FSMContext):
+    code = (message.text or "").strip()
+    if not (len(code) == 6 and code.isdigit()):
+        await message.answer("Введите шестизначный код из письма.")
+        return
+    data = await state.get_data()
+    email = data.get("email")
+    with SessionLocal() as db:
+        item = db.scalar(select(TelegramLinkCode).where(
+            TelegramLinkCode.email == email,
+            TelegramLinkCode.telegram_id == message.from_user.id))
+        if not item or item.expires_at < datetime.utcnow():
+            if item:
+                db.delete(item)
+                db.commit()
+            await state.clear()
+            await message.answer("Код истёк. Начните привязку заново: /start")
+            return
+        if item.attempts >= settings.link_code_max_attempts:
+            db.delete(item)
+            db.commit()
+            await state.clear()
+            await message.answer("Превышено число попыток. Начните заново: /start")
+            return
+        if item.code_hash != code_digest(message.from_user.id, code):
+            item.attempts += 1
+            db.commit()
+            await message.answer(f"Неверный код. Осталось попыток: {max(0, settings.link_code_max_attempts-item.attempts)}")
+            return
+        user = db.scalar(select(User).where(User.email == email, User.is_active.is_(True)))
+        if not user:
+            db.delete(item)
+            db.commit()
+            await state.clear()
+            await message.answer("Учётная запись недоступна. Обратитесь к администратору.")
+            return
+        old = db.scalar(select(TelegramBinding).where(TelegramBinding.user_id == user.id))
+        if old and old.telegram_id != message.from_user.id:
+            db.delete(item)
+            db.commit()
+            await state.clear()
+            await message.answer("Аккаунт уже привязан к другому Telegram. Обратитесь к администратору.")
+            return
+        binding = db.scalar(select(TelegramBinding).where(TelegramBinding.telegram_id == message.from_user.id))
+        if binding and binding.user_id != user.id:
+            db.delete(binding)
+        if old is None:
+            db.add(TelegramBinding(user_id=user.id, telegram_id=message.from_user.id,
+                username=message.from_user.username or ""))
+        else:
+            old.username = message.from_user.username or ""
+        db.delete(item)
+        db.commit()
+        admin = is_admin(user)
+        display_name = user.full_name or user.email
+    await state.clear()
+    await message.answer(
+        f"✅ Аккаунт <b>{escape(display_name)}</b> успешно привязан.\n"
+        "Теперь доступны сервисы и настройки уведомлений.",
+        reply_markup=main_menu(admin),
+    )
+
+@router.callback_query(F.data == "menu")
+async def menu_callback(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Сначала подключите аккаунт: /start", show_alert=True)
+        return
+    await callback.message.edit_text("Главное меню Freedom FDM:", reply_markup=main_menu(is_admin(user)))
+    await callback.answer()
+
+@router.callback_query(F.data.startswith("services:"))
+async def services_callback(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Требуется привязка аккаунта.", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    if len(parts) == 2:
+        mode, page = parts[1], 0
+    else:
+        mode, page = parts[1], int(parts[2])
+    if mode.isdigit():
+        mode, page = "all", int(mode)
+    await show_services(callback, mode, page)
+
+@router.callback_query(F.data.startswith("service:"))
+async def service_callback(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Требуется привязка аккаунта.", show_alert=True)
+        return
+    service_id = int(callback.data.split(":", 1)[1])
+    with SessionLocal() as db:
+        row = db.execute(select(Service, ServiceType).join(
+            ServiceType, Service.service_type_id == ServiceType.id
+        ).where(Service.id == service_id)).first()
+        if not row:
+            await callback.answer("Сервис не найден.", show_alert=True)
+            return
+        text = service_text(*row)
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ К сервисам", callback_data="services:0")],
+        [InlineKeyboardButton(text="🏠 Главное меню", callback_data="menu")],
+    ])
+    await callback.message.edit_text(text, reply_markup=markup)
+    await callback.answer()
+
+@router.callback_query(F.data == "profile")
+async def profile_callback(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Требуется привязка аккаунта.", show_alert=True)
+        return
+    with SessionLocal() as db:
+        binding = db.scalar(select(TelegramBinding).where(TelegramBinding.telegram_id == callback.from_user.id))
+    role = "Администратор" if is_admin(user) else "Просмотр"
+    await callback.message.edit_text(
+        f"👤 <b>Профиль Freedom FDM</b>\n\n"
+        f"ФИО: {escape(user.full_name or '—')}\n"
+        f"Email: {escape(user.email)}\n"
+        f"Роль: {role}\n"
+        f"Статус: {'Активен' if user.is_active else 'Отключён'}\n"
+        f"Telegram: @{escape(binding.username or 'не указан')}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="menu")]
+        ])
+    )
+    await callback.answer()
+
+@router.callback_query(F.data == "subscriptions")
+async def subscriptions_callback(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Требуется привязка аккаунта.", show_alert=True)
+        return
+    with SessionLocal() as db:
+        types = db.scalars(select(ServiceType).order_by(ServiceType.name)).all()
+        subs = {s.service_type_id: s.is_enabled for s in db.scalars(
+            select(MailingSubscription).where(MailingSubscription.user_id == user.id)).all()}
+        rows = []
+        for kind in types:
+            enabled = subs.get(kind.id, False)
+            rows.append([InlineKeyboardButton(
+                text=f"{'🟢' if enabled else '⚪'} {kind.name}",
+                callback_data=f"subtoggle:{kind.id}"
+            )])
+        rows.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="menu")])
+    await callback.message.edit_text(
+        "🔔 <b>Мои подписки</b>\nНажмите на тип услуги, чтобы включить или отключить уведомления.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+    )
+    await callback.answer()
+
+@router.callback_query(F.data.startswith("subtoggle:"))
+async def subscription_toggle(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Требуется привязка аккаунта.", show_alert=True)
+        return
+    type_id = int(callback.data.split(":", 1)[1])
+    with SessionLocal() as db:
+        kind = db.get(ServiceType, type_id)
+        if not kind:
+            await callback.answer("Тип услуги не найден.", show_alert=True)
+            return
+        sub = db.scalar(select(MailingSubscription).where(
+            MailingSubscription.user_id == user.id,
+            MailingSubscription.service_type_id == type_id))
+        if sub:
+            sub.is_enabled = not sub.is_enabled
+        else:
+            sub = MailingSubscription(user_id=user.id, service_type_id=type_id, is_enabled=True)
+            db.add(sub)
+        db.commit()
+    await subscriptions_callback(callback)
+
+@router.message(Command("search"))
+async def search_command(message: Message):
+    user = get_user(message.from_user.id)
+    if not user:
+        await message.answer("Сначала подключите аккаунт: /start")
+        return
+    query = " ".join((message.text or "").split()[1:]).strip().lower()
+    if not query:
+        await message.answer("Использование: /search название организации или ответственного")
+        return
+    with SessionLocal() as db:
+        rows = db.execute(select(Service, ServiceType).join(
+            ServiceType, Service.service_type_id == ServiceType.id
+        ).where(Service.is_active.is_(True)).order_by(Service.next_service_date)).all()
+        found = [(s, k) for s, k in rows if query in " ".join([
+            s.organization, s.contact_name or "", s.location or "", s.department or "",
+            k.name
+        ]).lower()][:10]
+    if not found:
+        await message.answer("Ничего не найдено.")
+        return
+    buttons = [[InlineKeyboardButton(
+        text=f"{s.organization[:40]} · {k.name}",
+        callback_data=f"service:{s.id}"
+    )] for s, k in found]
+    await message.answer(
+        f"Результаты поиска: {len(found)}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+    )
+
+async def send_reminders(bot: Bot, send_hour: int):
+    today = datetime.now(ZoneInfo(settings.app_timezone)).date()
+    stats = {"sent": 0, "failed": 0}
+    with SessionLocal() as db:
+        services = db.scalars(select(Service).where(
+            Service.is_active.is_(True),
+            Service.is_completed.is_(False),
+            Service.next_service_date >= today,
+        )).all()
+        for service in services:
+            days = (service.next_service_date - today).days
+            if days not in (45, 30, 14):
+                continue
+            kind = db.get(ServiceType, service.service_type_id)
+            if not kind:
+                continue
+            recipients = db.execute(select(
+                TelegramBinding.telegram_id, User.email, User.full_name
+            ).join(User, User.id == TelegramBinding.user_id).join(
+                MailingSubscription,
+                MailingSubscription.user_id == User.id
+            ).where(
+                MailingSubscription.service_type_id == service.service_type_id,
+                MailingSubscription.is_enabled.is_(True),
+                User.is_active.is_(True),
+            )).all()
+            for telegram_id, email, full_name in recipients:
+                delivery = db.scalar(select(TelegramReminderDelivery).where(
+                    TelegramReminderDelivery.service_id == service.id,
+                    TelegramReminderDelivery.due_date == service.next_service_date,
+                    TelegramReminderDelivery.days_before == days,
+                    TelegramReminderDelivery.send_hour == send_hour,
+                    TelegramReminderDelivery.telegram_id == telegram_id,
+                ))
+                if delivery and delivery.status == "sent":
+                    continue
+                if delivery is None:
+                    delivery = TelegramReminderDelivery(
+                        service_id=service.id, due_date=service.next_service_date,
+                        days_before=days, send_hour=send_hour,
+                        telegram_id=telegram_id, status="sending"
+                    )
+                    db.add(delivery)
+                    try:
+                        db.commit()
+                    except IntegrityError:
+                        db.rollback()
+                        continue
+                else:
+                    delivery.status = "sending"
+                    delivery.error = ""
+                    db.commit()
+                subject = (
+                    f"🔔 <b>Напоминание о предстоящем обслуживании</b>\n\n"
+                    f"Сервис: {escape(kind.name)}\n"
+                    f"Организация: {escape(service.organization)}\n"
+                    f"Действует до: <b>{service.next_service_date:%d.%m.%Y}</b>\n"
+                    f"Осталось: {days} дн.\n"
+                    f"Расположение: {escape(service.location or 'не указано')}\n"
+                    f"Ответственный: {escape(service.contact_name or 'не указан')}"
+                )
+                try:
+                    await bot.send_message(telegram_id, subject)
+                    delivery.status = "sent"
+                    delivery.sent_at = datetime.utcnow()
+                    delivery.error = ""
+                    stats["sent"] += 1
+                except Exception as exc:
+                    delivery.status = "failed"
+                    delivery.error = str(exc)[:2000]
+                    stats["failed"] += 1
+                    log.warning("Telegram reminder failed for %s: %s", telegram_id, exc)
+                db.commit()
+    log.info("Telegram reminders %02d:00 %s: %s", send_hour, today, stats)
+
+async def main():
+    init_bot_tables()
+    bot = Bot(token=settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher()
+    dp.include_router(router)
+
+    scheduler = AsyncIOScheduler(timezone=ZoneInfo(settings.app_timezone))
+    scheduler.add_job(send_reminders, "cron", args=[bot, 9], hour=9, minute=0,
+                      id="telegram-reminders-0900", replace_existing=True, max_instances=1)
+    scheduler.add_job(send_reminders, "cron", args=[bot, 15], hour=15, minute=0,
+                      id="telegram-reminders-1500", replace_existing=True, max_instances=1)
+    scheduler.start()
+    log.info("Freedom FDM Telegram bot started")
+    try:
+        await dp.start_polling(bot)
+    finally:
+        scheduler.shutdown(wait=False)
+        await bot.session.close()
+
+if __name__ == "__main__":
+    asyncio.run(main())
