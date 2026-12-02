@@ -66,11 +66,12 @@ def main_menu(is_admin: bool = False) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="📋 Все сервисы", callback_data="services:0"),
          InlineKeyboardButton(text="⚠️ Просроченные", callback_data="services:overdue")],
         [InlineKeyboardButton(text="📅 Ближайшие сроки", callback_data="services:upcoming"),
-         InlineKeyboardButton(text="🔔 Мои подписки", callback_data="subscriptions")],
+         InlineKeyboardButton(text="✅ Завершённые", callback_data="services:completed")],
+        [InlineKeyboardButton(text="🔔 Мои подписки", callback_data="subscriptions")],
         [InlineKeyboardButton(text="👤 Мой профиль", callback_data="profile")],
     ]
     if is_admin:
-        rows.append([InlineKeyboardButton(text="🛠 Управление в FDM", url="https://fdm.freedom1.ru/admin/users")])
+        rows.append([InlineKeyboardButton(text="🛠 Управление в FDM", url=f"{settings.app_base_url.rstrip(chr(47))}/admin/users")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def get_user(telegram_id: int) -> User | None:
