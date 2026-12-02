@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from sqlalchemy import (
-    Boolean, Date, DateTime, ForeignKey, Integer, String, Text,
+    BigInteger, Boolean, Date, DateTime, ForeignKey, Integer, String, Text,
     UniqueConstraint, create_engine, select
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -61,7 +61,7 @@ class TelegramBinding(Base):
     __tablename__ = "telegram_bindings"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True)
-    telegram_id: Mapped[int] = mapped_column(Integer, unique=True, index=True)
+    telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True)
     username: Mapped[str] = mapped_column(String(64), default="")
     linked_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
@@ -69,7 +69,7 @@ class TelegramLinkCode(Base):
     __tablename__ = "telegram_link_codes"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
-    telegram_id: Mapped[int] = mapped_column(Integer, index=True)
+    telegram_id: Mapped[int] = mapped_column(BigInteger, index=True)
     code_hash: Mapped[str] = mapped_column(String(64))
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
@@ -86,7 +86,7 @@ class TelegramReminderDelivery(Base):
     due_date: Mapped[date] = mapped_column(Date)
     days_before: Mapped[int] = mapped_column(Integer)
     send_hour: Mapped[int] = mapped_column(Integer)
-    telegram_id: Mapped[int] = mapped_column(Integer)
+    telegram_id: Mapped[int] = mapped_column(BigInteger)
     sent_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     status: Mapped[str] = mapped_column(String(20), default="sent")
     error: Mapped[str] = mapped_column(Text, default="")
