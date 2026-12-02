@@ -215,6 +215,9 @@ async def receive_email(message: Message, state: FSMContext):
             return
         code = f"{secrets.randbelow(1_000_000):06d}"
         item = db.scalar(select(TelegramLinkCode).where(TelegramLinkCode.email == email))
+        if item is not None and item.telegram_id == message.from_user.id and item.created_at > datetime.utcnow() - timedelta(seconds=60):
+            await message.answer("Код уже отправлен. Повторный запрос будет доступен через минуту.")
+            return
         if item is None:
             item = TelegramLinkCode(email=email, telegram_id=message.from_user.id,
                 code_hash=code_digest(message.from_user.id, code),
@@ -222,6 +225,7 @@ async def receive_email(message: Message, state: FSMContext):
                 attempts=0)
             db.add(item)
         else:
+            item.created_at = datetime.utcnow()
             item.telegram_id = message.from_user.id
             item.code_hash = code_digest(message.from_user.id, code)
             item.expires_at = datetime.utcnow() + timedelta(minutes=settings.link_code_ttl_minutes)
