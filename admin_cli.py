@@ -1,0 +1,193 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from aiogram import Bot
+from aiogram.client.default import DefaultBotProperties
+from sqlalchemy import select
+
+from config import settings
+from db import (
+    SessionLocal, User, Service, ServiceType, MailingSubscription,
+    TelegramBinding,
+)
+
+
+def recipients_for_broadcast(db):
+    rows = db.execute(
+        select(TelegramBinding.telegram_id, User.email, User.full_name)
+        .join(User, User.id == TelegramBinding.user_id)
+        .where(User.is_active.is_(True))
+        .order_by(User.email)
+    ).all()
+    return rows
+
+
+def upcoming_rows(db, horizon: int):
+    today = datetime.now(ZoneInfo(settings.app_timezone)).date()
+    stmt = (
+        select(Service, ServiceType)
+        .join(ServiceType, Service.service_type_id == ServiceType.id)
+        .where(
+            Service.is_active.is_(True),
+            Service.is_completed.is_(False),
+            Service.next_service_date >= today,
+            Service.next_service_date <= today + timedelta(days=horizon),
+        )
+        .order_by(Service.next_service_date, Service.organization)
+    )
+    return today, db.execute(stmt).all()
+
+
+def reminder_targets(db, service):
+    return db.execute(
+        select(TelegramBinding.telegram_id, User.email, User.full_name)
+        .join(User, User.id == TelegramBinding.user_id)
+        .join(MailingSubscription, MailingSubscription.user_id == User.id)
+        .where(
+            User.is_active.is_(True),
+            MailingSubscription.service_type_id == service.service_type_id,
+            MailingSubscription.is_enabled.is_(True),
+        )
+        .order_by(User.email)
+    ).all()
+
+
+async def send_messages(messages, dry_run: bool):
+    total = sum(len(targets) for _, targets in messages)
+    if dry_run:
+        print(f"Предпросмотр: сообщений к отправке — {total}. Для отправки добавьте --send.")
+        return
+    bot = Bot(
+        token=settings.bot_token,
+        default=DefaultBotProperties(),
+    )
+    sent = failed = 0
+    try:
+        for body, targets in messages:
+            for telegram_id, email, full_name in targets:
+                try:
+                    await bot.send_message(telegram_id, body, parse_mode=None)
+                    sent += 1
+                    print(f"OK  {email} (Telegram ID {telegram_id})")
+                except Exception as exc:
+                    failed += 1
+                    print(f"ERR {email} (Telegram ID {telegram_id}): {exc}")
+    finally:
+        await bot.session.close()
+    print(f"Итого: отправлено {sent}, ошибок {failed}, всего {total}.")
+
+
+def cmd_subscribers(_args):
+    with SessionLocal() as db:
+        rows = recipients_for_broadcast(db)
+    print(f"Активных привязанных подписчиков: {len(rows)}")
+    for telegram_id, email, full_name in rows:
+        print(f"- {full_name or 'Без имени'} | {email} | Telegram ID {telegram_id}")
+
+
+def cmd_check(_args):
+    with SessionLocal() as db:
+        today, rows = upcoming_rows(db, 45)
+        print(f"Дата сервера: {today}; горизонт: 45 дней; найдено услуг: {len(rows)}")
+        for service, kind in rows:
+            days = (service.next_service_date - today).days
+            recipients = reminder_targets(db, service)
+            print(
+                f"- {service.organization} | {kind.name} | "
+                f"{service.next_service_date:%d.%m.%Y} (через {days} дн.) | "
+                f"получателей: {len(recipients)}"
+            )
+            if not recipients:
+                print("  Причина: нет активных привязанных пользователей "
+                      "с включённой подпиской на этот тип услуги.")
+
+
+async def cmd_remind(args):
+    with SessionLocal() as db:
+        today, rows = upcoming_rows(db, args.days)
+        messages = []
+        print(f"Обслуживания на ближайшие {args.days} дней (дата: {today}):")
+        for service, kind in rows:
+            days = (service.next_service_date - today).days
+            targets = reminder_targets(db, service)
+            print(f"- {service.organization} / {kind.name}: "
+                  f"{service.next_service_date:%d.%m.%Y}, {days} дн., "
+                  f"получателей {len(targets)}")
+            if not targets:
+                continue
+            body = (
+                "🔔 Напоминание о предстоящем обслуживании\n\n"
+                f"Организация: {service.organization}\n"
+                f"Тип: {kind.name}\n"
+                f"Дата обслуживания: {service.next_service_date:%d.%m.%Y}\n"
+                f"Осталось дней: {days}\n"
+                f"Ответственный: {service.contact_name or 'не указан'}\n"
+                f"Расположение: {service.location or 'не указано'}"
+            )
+            messages.append((body, targets))
+    if not messages:
+        print("Нет подходящих получателей. Ничего не отправлено.")
+        return
+    await send_messages(messages, dry_run=not args.send)
+
+
+async def cmd_say(args):
+    with SessionLocal() as db:
+        targets = recipients_for_broadcast(db)
+    if not targets:
+        print("Нет активных привязанных подписчиков. Ничего не отправлено.")
+        return
+    print(f"Рассылка произвольного сообщения: получателей {len(targets)}")
+    print("--- ТЕКСТ ---")
+    print(args.text)
+    print("-------------")
+    await send_messages([(args.text, targets)], dry_run=not args.send)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="fdmbot",
+        description="Администрирование Telegram-бота Freedom FDM",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("subscribers", help="показать активных привязанных подписчиков")
+    sub.add_parser("check", help="показать ближайшие обслуживания и число получателей")
+
+    remind = sub.add_parser("remind", help="рассылка ближайших обслуживаний")
+    remind.add_argument("--days", type=int, choices=(14, 30, 45), default=45,
+                        help="горизонт поиска, по умолчанию 45 дней")
+    remind.add_argument("--send", action="store_true",
+                        help="действительно отправить; без флага только предпросмотр")
+
+    say = sub.add_parser("say", help="произвольное сообщение всем активным подписчикам бота")
+    say.add_argument("text", nargs="+", help="текст сообщения")
+    say.add_argument("--send", action="store_true",
+                     help="действительно отправить; без флага только предпросмотр")
+    return parser
+
+
+async def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.command == "subscribers":
+        cmd_subscribers(args)
+    elif args.command == "check":
+        cmd_check(args)
+    elif args.command == "remind":
+        await cmd_remind(args)
+    elif args.command == "say":
+        args.text = " ".join(args.text)
+        await cmd_say(args)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
