@@ -22,14 +22,15 @@ from aiogram.types import (
     Message
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, or_, and_
 from sqlalchemy.exc import IntegrityError
 
 from config import settings
 from db import (
     SessionLocal, User, Service, ServiceType, MailingSubscription,
     TelegramBinding, TelegramLinkCode, TelegramReminderDelivery,
-    init_bot_tables, get_linked_user
+    init_bot_tables, get_linked_user, PersonalReminder, ReminderCategory,
+    ReminderSubscription, UserGroup, UserGroupMembership
 )
 
 logging.basicConfig(
@@ -67,6 +68,10 @@ def main_menu(is_admin: bool = False) -> InlineKeyboardMarkup:
          InlineKeyboardButton(text="⚠️ Просроченные", callback_data="services:overdue")],
         [InlineKeyboardButton(text="📅 Ближайшие сроки", callback_data="services:upcoming"),
          InlineKeyboardButton(text="✅ Завершённые", callback_data="services:completed")],
+        [InlineKeyboardButton(text="📝 Мои задачи", callback_data="tasks:mine"),
+         InlineKeyboardButton(text="👥 Задачи групп", callback_data="tasks:group")],
+        [InlineKeyboardButton(text="🌐 Общие задачи", callback_data="tasks:all")],
+        [InlineKeyboardButton(text="✅ Завершённые задачи", callback_data="tasks:completed")],
         [InlineKeyboardButton(text="🔔 Мои подписки", callback_data="subscriptions")],
         [InlineKeyboardButton(text="👤 Мой профиль", callback_data="profile")],
     ]
@@ -79,7 +84,10 @@ def get_user(telegram_id: int) -> User | None:
         return get_linked_user(db, telegram_id)
 
 def is_admin(user: User) -> bool:
-    return bool(user.is_admin and user.email.strip().lower() in settings.configured_admin_emails)
+    # Основная роль берётся из users.is_admin на сайте.
+    # ADMIN_EMAILS оставляет резервный доступ постоянным администраторам.
+    email = user.email.strip().lower()
+    return bool(user.is_admin or email in settings.configured_admin_emails)
 
 def service_query(db, mode: str):
     today = datetime.now(ZoneInfo(settings.app_timezone)).date()
@@ -352,6 +360,155 @@ async def service_callback(callback: CallbackQuery):
     await callback.message.edit_text(text, reply_markup=markup)
     await callback.answer()
 
+
+def visible_reminder_filter(user_id: int):
+    return or_(
+        PersonalReminder.author_id == user_id,
+        PersonalReminder.assignee_id == user_id,
+        PersonalReminder.visibility == "public",
+        PersonalReminder.id.in_(
+            select(ReminderSubscription.reminder_id).where(ReminderSubscription.user_id == user_id)
+        ),
+        and_(
+            PersonalReminder.visibility == "group",
+            PersonalReminder.group_id.in_(
+                select(UserGroupMembership.group_id).where(UserGroupMembership.user_id == user_id)
+            )
+        ),
+    )
+
+@router.callback_query(F.data.startswith("tasks:"))
+async def tasks_callback(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Требуется привязка аккаунта.", show_alert=True)
+        return
+    mode = callback.data.split(":", 1)[1]
+    with SessionLocal() as db:
+        stmt = select(PersonalReminder).where(visible_reminder_filter(user.id))
+        if mode == "mine":
+            stmt = stmt.where(or_(PersonalReminder.author_id == user.id, PersonalReminder.assignee_id == user.id))
+            heading = "📝 <b>Мои задачи</b>"
+        elif mode == "group":
+            group_ids = select(UserGroupMembership.group_id).where(UserGroupMembership.user_id == user.id)
+            stmt = stmt.where(PersonalReminder.visibility == "group", PersonalReminder.group_id.in_(group_ids))
+            heading = "👥 <b>Задачи групп</b>"
+        elif mode == "all":
+            stmt = stmt.where(PersonalReminder.visibility == "public")
+            heading = "🌐 <b>Общие задачи</b>"
+        elif mode == "completed":
+            stmt = stmt.where(PersonalReminder.status == "completed")
+            heading = "✅ <b>Завершённые задачи</b>"
+        else:
+            stmt = stmt.where(PersonalReminder.status == "open")
+            heading = "📋 <b>Открытые задачи</b>"
+        rows = db.scalars(stmt.order_by(PersonalReminder.due_at).limit(25)).all()
+        if not rows:
+            body = f"{heading}\n\nЗадач по этому фильтру нет."
+            buttons = [[InlineKeyboardButton(text="⬅️ Главное меню", callback_data="menu")]]
+        else:
+            lines = [heading, ""]
+            buttons = []
+            for task in rows:
+                due = task.due_at.strftime("%d.%m.%Y %H:%M")
+                status = "✅" if task.status == "completed" else "🟢"
+                lines.append(f"{status} <b>{escape(task.title)}</b> · {due}")
+                buttons.append([InlineKeyboardButton(
+                    text=f"{status} {task.title[:42]}",
+                    callback_data=f"task:{task.id}"
+                )])
+            buttons.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="menu")])
+            body = "\n".join(lines)
+    await callback.message.edit_text(body, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await callback.answer()
+
+@router.callback_query(F.data.startswith("task:"))
+async def task_detail_callback(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Требуется привязка аккаунта.", show_alert=True)
+        return
+    task_id = int(callback.data.split(":", 1)[1])
+    with SessionLocal() as db:
+        task = db.get(PersonalReminder, task_id)
+        if not task:
+            await callback.answer("Задача не найдена.", show_alert=True)
+            return
+        visible = db.scalar(select(PersonalReminder.id).where(
+            PersonalReminder.id == task.id, visible_reminder_filter(user.id)
+        )) is not None
+        if not visible:
+            await callback.answer("Нет доступа к этой задаче.", show_alert=True)
+            return
+        author = db.get(User, task.author_id)
+        assignee = db.get(User, task.assignee_id) if task.assignee_id else None
+        category = db.get(ReminderCategory, task.category_id) if task.category_id else None
+        group = db.get(UserGroup, task.group_id) if task.group_id else None
+        lines = [
+            f"<b>{escape(task.title)}</b>",
+            escape(task.description or ""),
+            f"Срок: <b>{task.due_at:%d.%m.%Y %H:%M}</b>",
+            f"Автор: {escape((author.full_name or author.email) if author else '—')}",
+            f"Исполнитель: {escape(task.assignee_name or ((assignee.full_name or assignee.email) if assignee else 'не назначен'))}",
+            f"Категория: {escape(category.name if category else 'Без категории')}",
+            f"Доступ: {'Общее' if task.visibility == 'public' else ('Группа: ' + escape(group.name if group else '—') if task.visibility == 'group' else 'Личное')}",
+            f"Статус: {'Выполнено' if task.status == 'completed' else 'Открыто'}",
+        ]
+        in_group = bool(task.group_id and db.scalar(select(UserGroupMembership.id).where(
+            UserGroupMembership.user_id == user.id, UserGroupMembership.group_id == task.group_id
+        )))
+        can_change = (
+            task.author_id == user.id or task.assignee_id == user.id
+            or task.visibility == "public" or (task.visibility == "group" and in_group)
+        )
+        buttons = []
+        if can_change and task.status != "completed":
+            buttons.append([InlineKeyboardButton(text="✅ Выполнено", callback_data=f"taskdone:{task.id}")])
+        if can_change and task.status == "completed":
+            buttons.append([InlineKeyboardButton(text="↩️ Возобновить", callback_data=f"taskreopen:{task.id}")])
+        buttons.append([InlineKeyboardButton(text="⬅️ К задачам", callback_data="tasks:mine")])
+        body = "\n".join(line for line in lines if line)
+    await callback.message.edit_text(body, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await callback.answer()
+
+async def change_task_status(callback: CallbackQuery, task_id: int, completed: bool):
+    user = get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Требуется привязка аккаунта.", show_alert=True)
+        return
+    with SessionLocal() as db:
+        task = db.get(PersonalReminder, task_id)
+        if not task:
+            await callback.answer("Задача не найдена.", show_alert=True)
+            return
+        visible = db.scalar(select(PersonalReminder.id).where(
+            PersonalReminder.id == task.id, visible_reminder_filter(user.id)
+        )) is not None
+        in_group = bool(task.group_id and db.scalar(select(UserGroupMembership.id).where(
+            UserGroupMembership.user_id == user.id, UserGroupMembership.group_id == task.group_id
+        )))
+        allowed = (
+            task.author_id == user.id or task.assignee_id == user.id
+            or task.visibility == "public" or (task.visibility == "group" and in_group)
+        )
+        if not visible or not allowed:
+            await callback.answer("Недостаточно прав для изменения статуса.", show_alert=True)
+            return
+        task.status = "completed" if completed else "open"
+        task.completed_at = datetime.utcnow() if completed else None
+        task.updated_at = datetime.utcnow()
+        db.commit()
+    await callback.answer("Задача выполнена." if completed else "Задача возобновлена.")
+    await task_detail_callback(callback)
+
+@router.callback_query(F.data.startswith("taskdone:"))
+async def task_done_callback(callback: CallbackQuery):
+    await change_task_status(callback, int(callback.data.split(":", 1)[1]), True)
+
+@router.callback_query(F.data.startswith("taskreopen:"))
+async def task_reopen_callback(callback: CallbackQuery):
+    await change_task_status(callback, int(callback.data.split(":", 1)[1]), False)
+
 @router.callback_query(F.data == "profile")
 async def profile_callback(callback: CallbackQuery):
     user = get_user(callback.from_user.id)
@@ -537,6 +694,7 @@ async def main():
         BotCommand(command="start", description="Запустить бота / подключить аккаунт"),
         BotCommand(command="menu", description="Открыть главное меню"),
         BotCommand(command="search", description="Найти организацию или сервис"),
+        BotCommand(command="tasks", description="Открыть задачи"),
         BotCommand(command="unlink", description="Отвязать Telegram от аккаунта FDM"),
     ])
 
