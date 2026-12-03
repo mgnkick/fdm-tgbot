@@ -365,7 +365,7 @@ def visible_reminder_filter(user_id: int):
     return or_(
         PersonalReminder.author_id == user_id,
         PersonalReminder.assignee_id == user_id,
-        and_(PersonalReminder.visibility == "public", PersonalReminder.status == "open"),
+        PersonalReminder.visibility == "public",
         PersonalReminder.id.in_(
             select(ReminderSubscription.reminder_id).where(ReminderSubscription.user_id == user_id)
         ),
@@ -376,6 +376,16 @@ def visible_reminder_filter(user_id: int):
             )
         ),
     )
+
+def can_change_reminder_status(task: PersonalReminder, user_id: int, db) -> bool:
+    if task.author_id == user_id or task.assignee_id == user_id or task.visibility == "public":
+        return True
+    if task.visibility == "group" and task.group_id is not None:
+        return db.scalar(select(UserGroupMembership.id).where(
+            UserGroupMembership.user_id == user_id,
+            UserGroupMembership.group_id == task.group_id
+        )) is not None
+    return False
 
 @router.callback_query(F.data.startswith("tasks:"))
 async def tasks_callback(callback: CallbackQuery):
@@ -394,7 +404,7 @@ async def tasks_callback(callback: CallbackQuery):
             stmt = stmt.where(PersonalReminder.visibility == "group", PersonalReminder.group_id.in_(group_ids))
             heading = "👥 <b>Задачи групп</b>"
         elif mode == "all":
-            stmt = stmt.where(PersonalReminder.visibility == "public")
+            stmt = stmt.where(PersonalReminder.visibility == "public", PersonalReminder.status == "open")
             heading = "🌐 <b>Общие задачи</b>"
         elif mode == "completed":
             stmt = stmt.where(PersonalReminder.status == "completed")
@@ -404,7 +414,7 @@ async def tasks_callback(callback: CallbackQuery):
             heading = "📋 <b>Открытые задачи</b>"
         rows = db.scalars(stmt.order_by(PersonalReminder.due_at).limit(25)).all()
         if not rows:
-            body = f"{heading}\n\nЗадач по этому фильтру нет."
+            body = f"{heading}\\n\\nЗадач по этому фильтру нет."
             buttons = [[InlineKeyboardButton(text="⬅️ Главное меню", callback_data="menu")]]
         else:
             lines = [heading, ""]
@@ -413,12 +423,9 @@ async def tasks_callback(callback: CallbackQuery):
                 due = task.due_at.strftime("%d.%m.%Y %H:%M")
                 status = "✅" if task.status == "completed" else "🟢"
                 lines.append(f"{status} <b>{escape(task.title)}</b> · {due}")
-                buttons.append([InlineKeyboardButton(
-                    text=f"{status} {task.title[:42]}",
-                    callback_data=f"task:{task.id}"
-                )])
+                buttons.append([InlineKeyboardButton(text=f"{status} {task.title[:42]}", callback_data=f"task:{task.id}")])
             buttons.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="menu")])
-            body = "\n".join(lines)
+            body = "\\n".join(lines)
     await callback.message.edit_text(body, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     await callback.answer()
 
@@ -454,20 +461,14 @@ async def task_detail_callback(callback: CallbackQuery):
             f"Доступ: {'Общее' if task.visibility == 'public' else ('Группа: ' + escape(group.name if group else '—') if task.visibility == 'group' else 'Личное')}",
             f"Статус: {'Выполнено' if task.status == 'completed' else 'Открыто'}",
         ]
-        in_group = bool(task.group_id and db.scalar(select(UserGroupMembership.id).where(
-            UserGroupMembership.user_id == user.id, UserGroupMembership.group_id == task.group_id
-        )))
-        can_change = (
-            task.author_id == user.id or task.assignee_id == user.id
-            or task.visibility == "public" or (task.visibility == "group" and in_group)
-        )
+        can_change = can_change_reminder_status(task, user.id, db)
         buttons = []
         if can_change and task.status != "completed":
             buttons.append([InlineKeyboardButton(text="✅ Выполнено", callback_data=f"taskdone:{task.id}")])
         if can_change and task.status == "completed":
             buttons.append([InlineKeyboardButton(text="↩️ Возобновить", callback_data=f"taskreopen:{task.id}")])
         buttons.append([InlineKeyboardButton(text="⬅️ К задачам", callback_data="tasks:mine")])
-        body = "\n".join(line for line in lines if line)
+        body = "\\n".join(line for line in lines if line)
     await callback.message.edit_text(body, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     await callback.answer()
 
@@ -484,14 +485,7 @@ async def change_task_status(callback: CallbackQuery, task_id: int, completed: b
         visible = db.scalar(select(PersonalReminder.id).where(
             PersonalReminder.id == task.id, visible_reminder_filter(user.id)
         )) is not None
-        in_group = bool(task.group_id and db.scalar(select(UserGroupMembership.id).where(
-            UserGroupMembership.user_id == user.id, UserGroupMembership.group_id == task.group_id
-        )))
-        allowed = (
-            task.author_id == user.id or task.assignee_id == user.id
-            or task.visibility == "public" or (task.visibility == "group" and in_group)
-        )
-        if not visible or not allowed:
+        if not visible or not can_change_reminder_status(task, user.id, db):
             await callback.answer("Недостаточно прав для изменения статуса.", show_alert=True)
             return
         task.status = "completed" if completed else "open"
