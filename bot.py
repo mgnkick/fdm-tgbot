@@ -365,7 +365,7 @@ def visible_reminder_filter(user_id: int):
     return or_(
         PersonalReminder.author_id == user_id,
         PersonalReminder.assignee_id == user_id,
-        PersonalReminder.visibility == "public",
+        and_(PersonalReminder.visibility == "public", PersonalReminder.status == "open"),
         PersonalReminder.id.in_(
             select(ReminderSubscription.reminder_id).where(ReminderSubscription.user_id == user_id)
         ),
@@ -499,6 +499,7 @@ async def change_task_status(callback: CallbackQuery, task_id: int, completed: b
         task.updated_at = datetime.utcnow()
         db.commit()
     await callback.answer("Задача выполнена." if completed else "Задача возобновлена.")
+    callback.data = f"task:{task_id}"
     await task_detail_callback(callback)
 
 @router.callback_query(F.data.startswith("taskdone:"))
