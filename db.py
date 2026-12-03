@@ -50,6 +50,84 @@ class Service(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime)
     updated_at: Mapped[datetime] = mapped_column(DateTime)
 
+class PersonalReminder(Base):
+    __tablename__ = "personal_reminders"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    assignee_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    category_id: Mapped[int | None] = mapped_column(ForeignKey("reminder_categories.id", ondelete="SET NULL"), nullable=True)
+    group_id: Mapped[int | None] = mapped_column(ForeignKey("user_groups.id", ondelete="SET NULL"), nullable=True)
+    title: Mapped[str] = mapped_column(String(180))
+    assignee_name: Mapped[str] = mapped_column(String(160), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    due_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    visibility: Mapped[str] = mapped_column(String(16), default="private", index=True)
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+class ReminderCategory(Base):
+    __tablename__ = "reminder_categories"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(80))
+    owner_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=True)
+    is_global: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+class ReminderSubscription(Base):
+    __tablename__ = "reminder_subscriptions"
+    __table_args__ = (UniqueConstraint("reminder_id", "user_id", name="uq_reminder_subscription"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    reminder_id: Mapped[int] = mapped_column(ForeignKey("personal_reminders.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+
+class UserGroup(Base):
+    __tablename__ = "user_groups"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+
+class UserGroupMembership(Base):
+    __tablename__ = "user_group_memberships"
+    __table_args__ = (UniqueConstraint("user_id", "group_id", name="uq_user_group_membership"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    group_id: Mapped[int] = mapped_column(ForeignKey("user_groups.id", ondelete="CASCADE"), index=True)
+
+class ServiceSubtask(Base):
+    __tablename__ = "service_subtasks"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    service_id: Mapped[int] = mapped_column(ForeignKey("services.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(240))
+    description: Mapped[str] = mapped_column(Text, default="")
+    due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    assignee_name: Mapped[str] = mapped_column(String(160), default="")
+    is_completed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+class ServiceVerificationCheck(Base):
+    __tablename__ = "service_verification_checks"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    service_id: Mapped[int] = mapped_column(ForeignKey("services.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    person_name: Mapped[str] = mapped_column(String(160))
+    is_checked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+class NotificationCategory(Base):
+    __tablename__ = "notification_categories"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    owner_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=True)
+    is_global: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    group_id: Mapped[int | None] = mapped_column(ForeignKey("user_groups.id", ondelete="CASCADE"), nullable=True)
+    created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    event_key: Mapped[str] = mapped_column(String(40), default="service_due")
+
+class NotificationCategorySubscription(Base):
+    __tablename__ = "notification_category_subscriptions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    category_id: Mapped[int] = mapped_column(ForeignKey("notification_categories.id", ondelete="CASCADE"), index=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
 class MailingSubscription(Base):
     __tablename__ = "mailing_subscriptions"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
