@@ -18,7 +18,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+    BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
     Message
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -531,6 +531,14 @@ async def main():
     bot = Bot(token=settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
+
+    # Telegram displays these commands in the persistent Menu button.
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Запустить бота / подключить аккаунт"),
+        BotCommand(command="menu", description="Открыть главное меню"),
+        BotCommand(command="search", description="Найти организацию или сервис"),
+        BotCommand(command="unlink", description="Отвязать Telegram от аккаунта FDM"),
+    ])
 
     scheduler = AsyncIOScheduler(timezone=ZoneInfo(settings.app_timezone))
     scheduler.add_job(send_reminders, "cron", args=[bot, 9], hour=9, minute=0,
