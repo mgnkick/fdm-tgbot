@@ -8,6 +8,42 @@ ENV_FILE="/etc/fdm-tgbot.env"
 NETWORK="freedom-fdm_default"
 REPO="git@github.com:mgnkick/fdm-tgbot.git"
 
+# Универсальная справка: fdmbot --help, fdmbot -h, fdmbot help,
+# а также fdmbot <команда> --help.
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" || "${1:-}" == "help" ||
+      "${2:-}" == "--help" || "${2:-}" == "-h" ]]; then
+  cat <<'HELP'
+fdmbot — администрирование Freedom FDM Telegram Bot
+
+УПРАВЛЕНИЕ:
+  status                 состояние контейнера
+  logs [N]               последние N строк логов (100 по умолчанию)
+  follow                 логи в реальном времени
+  restart                перезапустить только Telegram-бота
+  stop / start           остановить / запустить бота
+  update                 обновить код из Git и пересобрать контейнер
+  health                 проверить PostgreSQL и Telegram API
+
+РАССЫЛКИ:
+  subscribers            список активных привязанных Telegram-пользователей
+  check                  ближайшие обслуживания и число получателей
+  remind                 предпросмотр обслуживаний на ближайшие 45 дней
+  remind --days 14       предпросмотр горизонта 14 дней
+  remind --send          выполнить ручную рассылку напоминаний
+  say "Текст"            предпросмотр сообщения всем привязанным пользователям
+  say "Текст" --send     отправить сообщение всем привязанным пользователям
+
+ПРИМЕРЫ:
+  fdmbot --help
+  fdmbot logs 200
+  fdmbot say "Плановые работы завтра в 10:00"
+  fdmbot say "Плановые работы завтра в 10:00" --send
+
+Без --send рассылки работают только в режиме предпросмотра.
+HELP
+  exit 0
+fi
+
 usage() {
   cat <<'EOF'
 fdmbot — управление Telegram-ботом Freedom FDM
