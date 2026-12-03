@@ -6,7 +6,7 @@ IMAGE="freedom-fdm-tgbot:latest"
 APP="/opt/fdm-tgbot/app"
 ENV_FILE="/etc/fdm-tgbot.env"
 NETWORK="freedom-fdm_default"
-REPO="https://github.com/mgnkick/fdm-tgbot.git"
+REPO="git@github.com:mgnkick/fdm-tgbot.git"
 
 usage() {
   cat <<'EOF'
@@ -60,15 +60,21 @@ update_bot() {
   if git -C "$APP" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git -C "$APP" pull --ff-only
   else
-    if ! curl -fsSL "https://codeload.github.com/mgnkick/fdm-tgbot/tar.gz/refs/heads/main" -o "$tmp/repo.tar.gz"; then
-      echo "Не удалось скачать архив. Если GitHub-репозиторий приватный, настройте SSH-доступ и git clone в $APP." >&2
-      rm -rf "$tmp"
-      exit 1
+    if git clone --depth 1 "$REPO" "$tmp/repo" >/dev/null 2>&1; then
+      cp -a "$APP" "$backup"
+      find "$APP" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+      cp -a "$tmp/repo/." "$APP/"
+    else
+      if ! curl -fsSL "https://codeload.github.com/mgnkick/fdm-tgbot/tar.gz/refs/heads/main" -o "$tmp/repo.tar.gz"; then
+        echo "Не удалось получить исходники. Для приватного репозитория добавьте SSH deploy key с read-only доступом и повторите fdmbot update." >&2
+        rm -rf "$tmp"
+        exit 1
+      fi
+      tar -xzf "$tmp/repo.tar.gz" --strip-components=1 -C "$tmp"
+      cp -a "$APP" "$backup"
+      find "$APP" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+      cp -a "$tmp/." "$APP/"
     fi
-    tar -xzf "$tmp/repo.tar.gz" --strip-components=1 -C "$tmp"
-    cp -a "$APP" "$backup"
-    find "$APP" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-    cp -a "$tmp/." "$APP/"
   fi
 
   echo "==> Проверяю конфигурацию и собираю образ..."
