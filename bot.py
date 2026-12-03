@@ -429,13 +429,11 @@ async def tasks_callback(callback: CallbackQuery):
     await callback.message.edit_text(body, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     await callback.answer()
 
-@router.callback_query(F.data.startswith("task:"))
-async def task_detail_callback(callback: CallbackQuery):
+async def render_task_detail(callback: CallbackQuery, task_id: int):
     user = get_user(callback.from_user.id)
     if not user:
         await callback.answer("Требуется привязка аккаунта.", show_alert=True)
         return
-    task_id = int(callback.data.split(":", 1)[1])
     with SessionLocal() as db:
         task = db.get(PersonalReminder, task_id)
         if not task:
@@ -452,8 +450,7 @@ async def task_detail_callback(callback: CallbackQuery):
         category = db.get(ReminderCategory, task.category_id) if task.category_id else None
         group = db.get(UserGroup, task.group_id) if task.group_id else None
         lines = [
-            f"<b>{escape(task.title)}</b>",
-            escape(task.description or ""),
+            f"<b>{escape(task.title)}</b>", escape(task.description or ""),
             f"Срок: <b>{task.due_at:%d.%m.%Y %H:%M}</b>",
             f"Автор: {escape((author.full_name or author.email) if author else '—')}",
             f"Исполнитель: {escape(task.assignee_name or ((assignee.full_name or assignee.email) if assignee else 'не назначен'))}",
@@ -470,6 +467,10 @@ async def task_detail_callback(callback: CallbackQuery):
         buttons.append([InlineKeyboardButton(text="⬅️ К задачам", callback_data="tasks:mine")])
         body = "\\n".join(line for line in lines if line)
     await callback.message.edit_text(body, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+@router.callback_query(F.data.startswith("task:"))
+async def task_detail_callback(callback: CallbackQuery):
+    await render_task_detail(callback, int(callback.data.split(":", 1)[1]))
     await callback.answer()
 
 async def change_task_status(callback: CallbackQuery, task_id: int, completed: bool):
@@ -493,8 +494,7 @@ async def change_task_status(callback: CallbackQuery, task_id: int, completed: b
         task.updated_at = datetime.utcnow()
         db.commit()
     await callback.answer("Задача выполнена." if completed else "Задача возобновлена.")
-    callback.data = f"task:{task_id}"
-    await task_detail_callback(callback)
+    await render_task_detail(callback, task_id)
 
 @router.callback_query(F.data.startswith("taskdone:"))
 async def task_done_callback(callback: CallbackQuery):
