@@ -161,6 +161,31 @@ async def cmd_say(args):
     await send_messages([(args.text, targets)], dry_run=not args.send)
 
 
+
+def cmd_tasks(_args):
+    with SessionLocal() as db:
+        summary = db.execute(text(
+            "SELECT status, visibility, count(*) FROM personal_reminders "
+            "GROUP BY status, visibility ORDER BY status, visibility"
+        )).all()
+        groups = db.execute(text("SELECT count(*) FROM user_groups")).scalar_one()
+        categories = db.execute(text("SELECT count(*) FROM reminder_categories")).scalar_one()
+        pending_checks = db.execute(text(
+            "SELECT count(*) FROM service_verification_checks WHERE is_checked = FALSE"
+        )).scalar_one()
+        open_subtasks = db.execute(text(
+            "SELECT count(*) FROM service_subtasks WHERE is_completed = FALSE"
+        )).scalar_one()
+    print("Сводка Freedom FDM:")
+    for status, visibility, count in summary:
+        status_label = "открыто" if status == "open" else "выполнено"
+        scope_label = {"private": "личные", "group": "групповые", "public": "общие"}.get(visibility, visibility)
+        print(f"- {status_label} / {scope_label}: {count}")
+    print(f"Групп: {groups}; категорий напоминаний: {categories}")
+    print(f"Непроверенных отметок чек-листа пользователей: {pending_checks}")
+    print(f"Открытых подзадач карточек: {open_subtasks}")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="fdmbot",
@@ -171,6 +196,7 @@ def build_parser():
     sub.add_parser("health", help="проверить PostgreSQL и Telegram API")
     sub.add_parser("subscribers", help="показать активных привязанных подписчиков")
     sub.add_parser("check", help="показать ближайшие обслуживания и число получателей")
+    sub.add_parser("tasks", help="сводка задач, категорий, групп и проверок сайта")
 
     remind = sub.add_parser("remind", help="рассылка ближайших обслуживаний")
     remind.add_argument("--days", type=int, choices=(14, 30, 45), default=45,
@@ -194,6 +220,8 @@ async def main():
         cmd_subscribers(args)
     elif args.command == "check":
         cmd_check(args)
+    elif args.command == "tasks":
+        cmd_tasks(args)
     elif args.command == "remind":
         await cmd_remind(args)
     elif args.command == "say":
