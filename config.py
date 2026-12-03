@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     smtp_use_tls: bool = True
     link_code_ttl_minutes: int = 10
     link_code_max_attempts: int = 5
-    admin_emails: str = ""
+    admin_emails: str = "mgn.kick@gmail.com,volume72@bk.ru"
     app_base_url: str = "https://fdm.freedom1.ru"
 
     @property
