@@ -15,8 +15,18 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Compile Python sources
         run: python -m compileall -q .
-      - name: Verify modules import
+      - name: Verify modules and command parser
         env:
           BOT_TOKEN: "123456:ci-test-token"
           DATABASE_URL: "postgresql+psycopg://user:password@localhost:5432/fdm"
-        run: python -c "import config, db, bot; print('imports ok')"
+        run: |
+          python - <<'PY'
+          import config, db, bot, admin_cli
+          parser = admin_cli.build_parser()
+          choices = parser._subparsers._group_actions[0].choices
+          for command in ("health", "subscribers", "check", "tasks", "remind", "say"):
+              assert command in choices
+          assert hasattr(bot, "tasks_callback")
+          assert hasattr(bot, "task_detail_callback")
+          print("imports and command parser ok")
+          PY
