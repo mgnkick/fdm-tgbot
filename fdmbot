@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+CONTAINER="freedom-fdm-bot"
+IMAGE="freedom-fdm-tgbot:latest"
+APP="/opt/fdm-tgbot/app"
+ENV_FILE="/etc/fdm-tgbot.env"
+NETWORK="freedom-fdm_default"
+REPO="https://github.com/mgnkick/fdm-tgbot.git"
+
+usage() {
+  cat <<'EOF'
+fdmbot — управление Telegram-ботом Freedom FDM
+
+Управление:
+  fdmbot status              состояние контейнера
+  fdmbot logs [N]            последние N строк логов (по умолчанию 100)
+  fdmbot follow              смотреть логи в реальном времени
+  fdmbot restart             перезапустить бота
+  fdmbot stop                остановить бота
+  fdmbot start               запустить остановленный контейнер
+  fdmbot update              получить код из Git, собрать и обновить только бота
+  fdmbot health              проверить Telegram API и PostgreSQL
+
+Рассылки:
+  fdmbot subscribers         список привязанных активных пользователей
+  fdmbot check               показать ближайшие обслуживания и получателей
+  fdmbot remind              предпросмотр рассылки по обслуживаниям на 45 дней
+  fdmbot remind --days 14    предпросмотр на 14 дней
+  fdmbot remind --send       реально отправить напоминания
+  fdmbot say "Текст"         предпросмотр сообщения всем подписчикам бота
+  fdmbot say "Текст" --send  реально отправить сообщение всем подписчикам
+
+Без --send команды remind и say ничего не отправляют.
+Обновление не затрагивает контейнеры сайта и PostgreSQL.
+EOF
+}
+
+need_container() {
+  docker inspect "$CONTAINER" >/dev/null 2>&1 || {
+    echo "Контейнер $CONTAINER не найден." >&2
+    exit 1
+  }
+}
+
+admin_cli() {
+  need_container
+  docker exec "$CONTAINER" python /app/admin_cli.py "$@"
+}
+
+update_bot() {
+  command -v curl >/dev/null
+  command -v tar >/dev/null
+  mkdir -p "$APP"
+  local tmp backup
+  tmp="$(mktemp -d)"
+  backup="${APP}.backup.$(date +%Y%m%d-%H%M%S)"
+
+  echo "==> Получаю исходники..."
+  if git -C "$APP" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -C "$APP" pull --ff-only
+  else
+    if ! curl -fsSL "https://codeload.github.com/mgnkick/fdm-tgbot/tar.gz/refs/heads/main" -o "$tmp/repo.tar.gz"; then
+      echo "Не удалось скачать архив. Если GitHub-репозиторий приватный, настройте SSH-доступ и git clone в $APP." >&2
+      rm -rf "$tmp"
+      exit 1
+    fi
+    tar -xzf "$tmp/repo.tar.gz" --strip-components=1 -C "$tmp"
+    cp -a "$APP" "$backup"
+    find "$APP" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    cp -a "$tmp/." "$APP/"
+  fi
+
+  echo "==> Проверяю конфигурацию и собираю образ..."
+  [[ -f "$ENV_FILE" ]] || { echo "Не найден $ENV_FILE" >&2; exit 1; }
+  docker image inspect "$IMAGE" >/dev/null 2>&1 && docker image tag "$IMAGE" "freedom-fdm-tgbot:previous" || true
+  docker build -t "$IMAGE" "$APP"
+
+  echo "==> Перезапускаю только Telegram-бота..."
+  docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+  if ! docker run -d --name "$CONTAINER" --restart unless-stopped \
+      --network "$NETWORK" --env-file "$ENV_FILE" "$IMAGE"; then
+    echo "Запуск новой версии не удался. Пробую вернуть предыдущий образ..."
+    if docker image inspect "freedom-fdm-tgbot:previous" >/dev/null 2>&1; then
+      docker run -d --name "$CONTAINER" --restart unless-stopped \
+        --network "$NETWORK" --env-file "$ENV_FILE" "freedom-fdm-tgbot:previous"
+    fi
+    exit 1
+  fi
+  sleep 3
+  docker ps --filter "name=^/${CONTAINER}$"
+  docker logs --tail 30 "$CONTAINER"
+  echo "Обновление завершено. Резервная копия исходников: ${backup:-не создавалась (обновление через git)}"
+}
+
+case "${1:-help}" in
+  help|-h|--help) usage ;;
+  status)
+    need_container
+    docker inspect -f 'Status={{.State.Status}} RestartCount={{.RestartCount}} StartedAt={{.State.StartedAt}}' "$CONTAINER"
+    ;;
+  logs)
+    need_container
+    docker logs --tail "${2:-100}" "$CONTAINER"
+    ;;
+  follow)
+    need_container
+    docker logs -f --tail 50 "$CONTAINER"
+    ;;
+  restart) need_container; docker restart "$CONTAINER" ;;
+  stop) need_container; docker stop "$CONTAINER" ;;
+  start) need_container; docker start "$CONTAINER" ;;
+  update) update_bot ;;
+  health) admin_cli health ;;
+  subscribers|check|remind|say) admin_cli "$@" ;;
+  *)
+    echo "Неизвестная команда: $1" >&2
+    usage
+    exit 2
+    ;;
+esac
