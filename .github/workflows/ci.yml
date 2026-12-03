@@ -28,5 +28,10 @@ jobs:
               assert command in choices
           assert hasattr(bot, "tasks_callback")
           assert hasattr(bot, "task_detail_callback")
+          assert db.TelegramServiceSubscription.__tablename__ == "telegram_service_subscriptions"
+          assert db.TelegramReminderDelivery.__tablename__ == "telegram_reminder_deliveries"
+          assert "uq_telegram_user_type" in {constraint.name for constraint in db.TelegramServiceSubscription.__table__.constraints}
+          schedule = bot.service_schedule('[{"days_before":12,"times":["07:15"]}]')
+          assert schedule == [{"days_before": 12, "times": {"07:15"}}]
           print("imports and command parser ok")
           PY

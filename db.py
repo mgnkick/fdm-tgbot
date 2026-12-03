@@ -46,6 +46,7 @@ class Service(Base):
     department: Mapped[str] = mapped_column(String(160), default="")
     contact_name: Mapped[str] = mapped_column(String(160), default="")
     notes: Mapped[str] = mapped_column(Text, default="")
+    reminder_schedule: Mapped[str] = mapped_column(Text, default='[{"days_before":30,"times":["09:00","15:00"]},{"days_before":21,"times":["09:00","15:00"]},{"days_before":7,"times":["09:00","15:00"]}]')
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime)
     updated_at: Mapped[datetime] = mapped_column(DateTime)
@@ -135,6 +136,14 @@ class MailingSubscription(Base):
     service_type_id: Mapped[int] = mapped_column(ForeignKey("service_types.id"))
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
 
+class TelegramServiceSubscription(Base):
+    __tablename__ = "telegram_service_subscriptions"
+    __table_args__ = (UniqueConstraint("user_id", "service_type_id", name="uq_telegram_user_type"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    service_type_id: Mapped[int] = mapped_column(ForeignKey("service_types.id", ondelete="CASCADE"), index=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
 class TelegramBinding(Base):
     __tablename__ = "telegram_bindings"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -176,6 +185,7 @@ def init_bot_tables() -> None:
             TelegramBinding.__table__,
             TelegramLinkCode.__table__,
             TelegramReminderDelivery.__table__,
+            TelegramServiceSubscription.__table__,
         ],
     )
 

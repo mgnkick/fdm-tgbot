@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import secrets
 import smtplib
@@ -22,12 +23,12 @@ from aiogram.types import (
     Message
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sqlalchemy import select, delete, or_, and_
+from sqlalchemy import select, delete, or_, and_, func
 from sqlalchemy.exc import IntegrityError
 
 from config import settings
 from db import (
-    SessionLocal, User, Service, ServiceType, MailingSubscription,
+    SessionLocal, User, Service, ServiceType, MailingSubscription, TelegramServiceSubscription,
     TelegramBinding, TelegramLinkCode, TelegramReminderDelivery,
     init_bot_tables, get_linked_user, PersonalReminder, ReminderCategory,
     ReminderSubscription, UserGroup, UserGroupMembership
@@ -535,17 +536,19 @@ async def subscriptions_callback(callback: CallbackQuery):
     with SessionLocal() as db:
         types = db.scalars(select(ServiceType).order_by(ServiceType.name)).all()
         subs = {s.service_type_id: s.is_enabled for s in db.scalars(
+            select(TelegramServiceSubscription).where(TelegramServiceSubscription.user_id == user.id)).all()}
+        legacy = {s.service_type_id: s.is_enabled for s in db.scalars(
             select(MailingSubscription).where(MailingSubscription.user_id == user.id)).all()}
         rows = []
         for kind in types:
-            enabled = subs.get(kind.id, False)
+            enabled = subs.get(kind.id, legacy.get(kind.id, False))
             rows.append([InlineKeyboardButton(
                 text=f"{'🟢' if enabled else '⚪'} {kind.name}",
                 callback_data=f"subtoggle:{kind.id}"
             )])
         rows.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="menu")])
     await callback.message.edit_text(
-        "🔔 <b>Мои подписки</b>\nНажмите на тип услуги, чтобы включить или отключить уведомления.",
+        "🔔 <b>Уведомления Telegram</b>\nНажмите на тип услуги, чтобы включить или отключить Telegram-напоминания. Почтовые подписки настраиваются на сайте.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
     )
     await callback.answer()
@@ -562,13 +565,19 @@ async def subscription_toggle(callback: CallbackQuery):
         if not kind:
             await callback.answer("Тип услуги не найден.", show_alert=True)
             return
-        sub = db.scalar(select(MailingSubscription).where(
-            MailingSubscription.user_id == user.id,
-            MailingSubscription.service_type_id == type_id))
+        sub = db.scalar(select(TelegramServiceSubscription).where(
+            TelegramServiceSubscription.user_id == user.id,
+            TelegramServiceSubscription.service_type_id == type_id))
         if sub:
             sub.is_enabled = not sub.is_enabled
         else:
-            sub = MailingSubscription(user_id=user.id, service_type_id=type_id, is_enabled=True)
+            legacy = db.scalar(select(MailingSubscription).where(
+                MailingSubscription.user_id == user.id,
+                MailingSubscription.service_type_id == type_id))
+            sub = TelegramServiceSubscription(
+                user_id=user.id, service_type_id=type_id,
+                is_enabled=not (legacy.is_enabled if legacy else False),
+            )
             db.add(sub)
         db.commit()
     await subscriptions_callback(callback)
@@ -603,9 +612,48 @@ async def search_command(message: Message):
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
     )
 
-async def send_reminders(bot: Bot, send_hour: int):
-    today = datetime.now(ZoneInfo(settings.app_timezone)).date()
-    stats = {"sent": 0, "failed": 0}
+def service_schedule(raw: str | None) -> list[dict]:
+    default = [
+        {"days_before": 30, "times": ["09:00", "15:00"]},
+        {"days_before": 21, "times": ["09:00", "15:00"]},
+        {"days_before": 7, "times": ["09:00", "15:00"]},
+    ]
+    try:
+        rows = json.loads(raw) if raw else default
+        if not isinstance(rows, list):
+            return default
+        valid = []
+        for row in rows:
+            days = int(row["days_before"])
+            times = row["times"]
+            if not 0 <= days <= 3650 or not isinstance(times, list):
+                continue
+            normalized = []
+            for value in times:
+                hour, minute = map(int, str(value).split(":"))
+                if 0 <= hour <= 23 and 0 <= minute <= 59:
+                    normalized.append(f"{hour:02d}:{minute:02d}")
+            if normalized:
+                valid.append({"days_before": days, "times": set(normalized)})
+        return valid or default
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return default
+
+
+async def send_reminders(bot: Bot, send_time: str | None = None):
+    now = datetime.now(ZoneInfo(settings.app_timezone))
+    today = now.date()
+    if send_time is None:
+        send_time = now.strftime("%H:%M")
+    try:
+        hour, minute = map(int, send_time.split(":"))
+        if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+            raise ValueError
+        send_time = f"{hour:02d}:{minute:02d}"
+    except (ValueError, AttributeError):
+        raise ValueError("send_time должен быть в формате HH:MM")
+    send_key = hour * 100 + minute
+    stats = {"matched": 0, "sent": 0, "failed": 0}
     with SessionLocal() as db:
         services = db.scalars(select(Service).where(
             Service.is_active.is_(True),
@@ -614,8 +662,10 @@ async def send_reminders(bot: Bot, send_hour: int):
         )).all()
         for service in services:
             days = (service.next_service_date - today).days
-            if days not in (45, 30, 14):
+            schedule = service_schedule(service.reminder_schedule)
+            if not any(row["days_before"] == days and send_time in row["times"] for row in schedule):
                 continue
+            stats["matched"] += 1
             kind = db.get(ServiceType, service.service_type_id)
             if not kind:
                 continue
@@ -624,9 +674,12 @@ async def send_reminders(bot: Bot, send_hour: int):
             ).join(User, User.id == TelegramBinding.user_id).join(
                 MailingSubscription,
                 MailingSubscription.user_id == User.id
-            ).where(
+            ).outerjoin(TelegramServiceSubscription, and_(
+                TelegramServiceSubscription.user_id == User.id,
+                TelegramServiceSubscription.service_type_id == service.service_type_id
+            )).where(
                 MailingSubscription.service_type_id == service.service_type_id,
-                MailingSubscription.is_enabled.is_(True),
+                func.coalesce(TelegramServiceSubscription.is_enabled, MailingSubscription.is_enabled).is_(True),
                 User.is_active.is_(True),
             )).all()
             for telegram_id, email, full_name in recipients:
@@ -634,15 +687,24 @@ async def send_reminders(bot: Bot, send_hour: int):
                     TelegramReminderDelivery.service_id == service.id,
                     TelegramReminderDelivery.due_date == service.next_service_date,
                     TelegramReminderDelivery.days_before == days,
-                    TelegramReminderDelivery.send_hour == send_hour,
+                    TelegramReminderDelivery.send_hour == send_key,
                     TelegramReminderDelivery.telegram_id == telegram_id,
                 ))
+                if delivery is None and minute == 0:
+                    # Preserve the old hourly delivery key during the rollout.
+                    delivery = db.scalar(select(TelegramReminderDelivery).where(
+                        TelegramReminderDelivery.service_id == service.id,
+                        TelegramReminderDelivery.due_date == service.next_service_date,
+                        TelegramReminderDelivery.days_before == days,
+                        TelegramReminderDelivery.send_hour == hour,
+                        TelegramReminderDelivery.telegram_id == telegram_id,
+                    ))
                 if delivery and delivery.status == "sent":
                     continue
                 if delivery is None:
                     delivery = TelegramReminderDelivery(
                         service_id=service.id, due_date=service.next_service_date,
-                        days_before=days, send_hour=send_hour,
+                        days_before=days, send_hour=send_key,
                         telegram_id=telegram_id, status="sending"
                     )
                     db.add(delivery)
@@ -676,7 +738,7 @@ async def send_reminders(bot: Bot, send_hour: int):
                     stats["failed"] += 1
                     log.warning("Telegram reminder failed for %s: %s", telegram_id, exc)
                 db.commit()
-    log.info("Telegram reminders %02d:00 %s: %s", send_hour, today, stats)
+    log.info("Telegram reminders %s %s: %s", send_time, today, stats)
 
 async def main():
     init_bot_tables()
@@ -694,10 +756,8 @@ async def main():
     ])
 
     scheduler = AsyncIOScheduler(timezone=ZoneInfo(settings.app_timezone))
-    scheduler.add_job(send_reminders, "cron", args=[bot, 9], hour=9, minute=0,
-                      id="telegram-reminders-0900", replace_existing=True, max_instances=1)
-    scheduler.add_job(send_reminders, "cron", args=[bot, 15], hour=15, minute=0,
-                      id="telegram-reminders-1500", replace_existing=True, max_instances=1)
+    scheduler.add_job(send_reminders, "cron", args=[bot], minute="*",
+                      id="telegram-reminders-flexible", replace_existing=True, max_instances=1)
     scheduler.start()
     log.info("Freedom FDM Telegram bot started")
     try:
