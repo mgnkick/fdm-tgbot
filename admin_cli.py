@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
+import unicodedata
+from uuid import uuid4
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -13,13 +16,30 @@ from sqlalchemy import select, text, func, and_
 from config import settings
 from db import (
     SessionLocal, User, Service, ServiceType, MailingSubscription,
-    TelegramBinding, TelegramServiceSubscription,
+    TelegramBinding, TelegramServiceSubscription, ManualNotificationDelivery,
 )
+
+
+def normalize_cli_text(value: str) -> str:
+    """Repair text typed through legacy Windows/SSH code pages when argv has surrogate bytes."""
+    if not any(0xDC80 <= ord(char) <= 0xDCFF for char in value):
+        return value
+    raw = os.fsencode(value)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        candidates = [raw.decode(encoding, errors="replace") for encoding in ("cp1251", "cp866")]
+        def score(candidate: str) -> int:
+            cyrillic = sum(char.isalpha() and "CYRILLIC" in unicodedata.name(char, "") for char in candidate)
+            letters = sum(char.isalpha() for char in candidate)
+            symbols = sum(unicodedata.category(char) in {"So", "Sm", "Sk"} for char in candidate)
+            return cyrillic * 2 + letters - symbols * 2
+        return max(candidates, key=score)
 
 
 def recipients_for_broadcast(db):
     rows = db.execute(
-        select(TelegramBinding.telegram_id, User.email, User.full_name)
+        select(TelegramBinding.telegram_id, User.email, User.full_name, User.id)
         .join(User, User.id == TelegramBinding.user_id)
         .where(User.is_active.is_(True))
         .order_by(User.email)
@@ -45,7 +65,7 @@ def upcoming_rows(db, horizon: int):
 
 def reminder_targets(db, service):
     return db.execute(
-        select(TelegramBinding.telegram_id, User.email, User.full_name)
+        select(TelegramBinding.telegram_id, User.email, User.full_name, User.id)
         .join(User, User.id == TelegramBinding.user_id)
         .join(MailingSubscription, MailingSubscription.user_id == User.id)
         .outerjoin(TelegramServiceSubscription, and_(
@@ -61,8 +81,8 @@ def reminder_targets(db, service):
     ).all()
 
 
-async def send_messages(messages, dry_run: bool):
-    total = sum(len(targets) for _, targets in messages)
+async def send_messages(messages, dry_run: bool, source: str):
+    total = sum(len(targets) for _, targets, _service_id in messages)
     if dry_run:
         print(f"Предпросмотр: сообщений к отправке — {total}. Для отправки добавьте --send.")
         return
@@ -71,16 +91,26 @@ async def send_messages(messages, dry_run: bool):
         default=DefaultBotProperties(),
     )
     sent = failed = 0
+    campaign_id = f"{source}:{uuid4()}"
     try:
-        for body, targets in messages:
-            for telegram_id, email, full_name in targets:
-                try:
-                    await bot.send_message(telegram_id, body, parse_mode=None)
-                    sent += 1
-                    print(f"OK  {email} (Telegram ID {telegram_id})")
-                except Exception as exc:
-                    failed += 1
-                    print(f"ERR {email} (Telegram ID {telegram_id}): {exc}")
+        with SessionLocal() as db:
+            for body, targets, service_id in messages:
+                for telegram_id, email, full_name, user_id in targets:
+                    status, error = "sent", ""
+                    try:
+                        await bot.send_message(telegram_id, body, parse_mode=None)
+                        sent += 1
+                        print(f"OK  {email} (Telegram ID {telegram_id})")
+                    except Exception as exc:
+                        status, error = "failed", str(exc)[:2000]
+                        failed += 1
+                        print(f"ERR {email} (Telegram ID {telegram_id}): {exc}")
+                    db.add(ManualNotificationDelivery(
+                        campaign_id=campaign_id, source=source, service_id=service_id,
+                        channel="telegram", recipient_user_id=user_id,
+                        recipient=f"{full_name or email} (Telegram ID {telegram_id})", message=body,
+                        status=status, error=error))
+                    db.commit()
     finally:
         await bot.session.close()
     print(f"Итого: отправлено {sent}, ошибок {failed}, всего {total}.")
@@ -102,7 +132,7 @@ def cmd_subscribers(_args):
     with SessionLocal() as db:
         rows = recipients_for_broadcast(db)
     print(f"Активных привязанных подписчиков: {len(rows)}")
-    for telegram_id, email, full_name in rows:
+    for telegram_id, email, full_name, _user_id in rows:
         print(f"- {full_name or 'Без имени'} | {email} | Telegram ID {telegram_id}")
 
 
@@ -145,11 +175,11 @@ async def cmd_remind(args):
                 f"Ответственный: {service.contact_name or 'не указан'}\n"
                 f"Расположение: {service.location or 'не указано'}"
             )
-            messages.append((body, targets))
+            messages.append((body, targets, service.id))
     if not messages:
         print("Нет подходящих получателей. Ничего не отправлено.")
         return
-    await send_messages(messages, dry_run=not args.send)
+    await send_messages(messages, dry_run=not args.send, source="fdmbot remind")
 
 
 async def cmd_say(args):
@@ -160,9 +190,10 @@ async def cmd_say(args):
         return
     print(f"Рассылка произвольного сообщения: получателей {len(targets)}")
     print("--- ТЕКСТ ---")
+    args.text = normalize_cli_text(args.text)
     print(args.text)
     print("-------------")
-    await send_messages([(args.text, targets)], dry_run=not args.send)
+    await send_messages([(args.text, targets, None)], dry_run=not args.send, source="fdmbot say")
 
 
 

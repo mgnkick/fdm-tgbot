@@ -81,7 +81,7 @@ need_container() {
 
 admin_cli() {
   need_container
-  docker exec "$CONTAINER" python /app/admin_cli.py "$@"
+  docker exec "$CONTAINER" env LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONUTF8=1 PYTHONIOENCODING=utf-8:backslashreplace python /app/admin_cli.py "$@"
 }
 
 update_bot() {

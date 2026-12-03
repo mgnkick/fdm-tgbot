@@ -178,6 +178,20 @@ class TelegramReminderDelivery(Base):
     status: Mapped[str] = mapped_column(String(20), default="sent")
     error: Mapped[str] = mapped_column(Text, default="")
 
+class ManualNotificationDelivery(Base):
+    __tablename__ = "manual_notification_deliveries"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    campaign_id: Mapped[str] = mapped_column(String(64), index=True)
+    source: Mapped[str] = mapped_column(String(40), index=True)
+    service_id: Mapped[int | None] = mapped_column(ForeignKey("services.id", ondelete="SET NULL"), nullable=True, index=True)
+    channel: Mapped[str] = mapped_column(String(16), index=True)
+    recipient_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    recipient: Mapped[str] = mapped_column(String(320))
+    message: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default="sent", index=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+    sent_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
 def init_bot_tables() -> None:
     Base.metadata.create_all(
         bind=engine,
@@ -186,6 +200,7 @@ def init_bot_tables() -> None:
             TelegramLinkCode.__table__,
             TelegramReminderDelivery.__table__,
             TelegramServiceSubscription.__table__,
+            ManualNotificationDelivery.__table__,
         ],
     )
 
