@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from config import settings
 from db import (
@@ -80,6 +80,18 @@ async def send_messages(messages, dry_run: bool):
     finally:
         await bot.session.close()
     print(f"Итого: отправлено {sent}, ошибок {failed}, всего {total}.")
+
+
+async def cmd_health(_args):
+    with SessionLocal() as db:
+        db.execute(text("SELECT 1"))
+    print("PostgreSQL: OK")
+    bot = Bot(token=settings.bot_token, default=DefaultBotProperties())
+    try:
+        me = await bot.get_me()
+        print(f"Telegram API: OK (@{me.username}, id={me.id})")
+    finally:
+        await bot.session.close()
 
 
 def cmd_subscribers(_args):
@@ -156,6 +168,7 @@ def build_parser():
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    sub.add_parser("health", help="проверить PostgreSQL и Telegram API")
     sub.add_parser("subscribers", help="показать активных привязанных подписчиков")
     sub.add_parser("check", help="показать ближайшие обслуживания и число получателей")
 
@@ -175,7 +188,9 @@ def build_parser():
 async def main():
     parser = build_parser()
     args = parser.parse_args()
-    if args.command == "subscribers":
+    if args.command == "health":
+        await cmd_health(args)
+    elif args.command == "subscribers":
         cmd_subscribers(args)
     elif args.command == "check":
         cmd_check(args)
