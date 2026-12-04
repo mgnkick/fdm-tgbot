@@ -11,11 +11,11 @@ from zoneinfo import ZoneInfo
 
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
-from sqlalchemy import select, text, func, and_
+from sqlalchemy import select, text, and_
 
 from config import settings
 from db import (
-    SessionLocal, User, Service, ServiceType, MailingSubscription,
+    SessionLocal, User, Service, ServiceType,
     TelegramBinding, TelegramServiceSubscription, ManualNotificationDelivery,
 )
 
@@ -67,15 +67,13 @@ def reminder_targets(db, service):
     return db.execute(
         select(TelegramBinding.telegram_id, User.email, User.full_name, User.id)
         .join(User, User.id == TelegramBinding.user_id)
-        .join(MailingSubscription, MailingSubscription.user_id == User.id)
-        .outerjoin(TelegramServiceSubscription, and_(
+        .join(TelegramServiceSubscription, and_(
             TelegramServiceSubscription.user_id == User.id,
             TelegramServiceSubscription.service_type_id == service.service_type_id,
         ))
         .where(
             User.is_active.is_(True),
-            MailingSubscription.service_type_id == service.service_type_id,
-            func.coalesce(TelegramServiceSubscription.is_enabled, MailingSubscription.is_enabled).is_(True),
+            TelegramServiceSubscription.is_enabled.is_(True),
         )
         .order_by(User.email)
     ).all()

@@ -23,12 +23,12 @@ from aiogram.types import (
     Message
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sqlalchemy import select, delete, or_, and_, func
+from sqlalchemy import select, delete, or_, and_
 from sqlalchemy.exc import IntegrityError
 
 from config import settings
 from db import (
-    SessionLocal, User, Service, ServiceType, MailingSubscription, TelegramServiceSubscription,
+    SessionLocal, User, Service, ServiceType, TelegramServiceSubscription,
     TelegramBinding, TelegramLinkCode, TelegramReminderDelivery,
     init_bot_tables, get_linked_user, PersonalReminder, ReminderCategory,
     ReminderSubscription, UserGroup, UserGroupMembership
@@ -537,11 +537,9 @@ async def subscriptions_callback(callback: CallbackQuery):
         types = db.scalars(select(ServiceType).order_by(ServiceType.name)).all()
         subs = {s.service_type_id: s.is_enabled for s in db.scalars(
             select(TelegramServiceSubscription).where(TelegramServiceSubscription.user_id == user.id)).all()}
-        legacy = {s.service_type_id: s.is_enabled for s in db.scalars(
-            select(MailingSubscription).where(MailingSubscription.user_id == user.id)).all()}
         rows = []
         for kind in types:
-            enabled = subs.get(kind.id, legacy.get(kind.id, False))
+            enabled = subs.get(kind.id, False)
             rows.append([InlineKeyboardButton(
                 text=f"{'🟢' if enabled else '⚪'} {kind.name}",
                 callback_data=f"subtoggle:{kind.id}"
@@ -571,12 +569,8 @@ async def subscription_toggle(callback: CallbackQuery):
         if sub:
             sub.is_enabled = not sub.is_enabled
         else:
-            legacy = db.scalar(select(MailingSubscription).where(
-                MailingSubscription.user_id == user.id,
-                MailingSubscription.service_type_id == type_id))
             sub = TelegramServiceSubscription(
-                user_id=user.id, service_type_id=type_id,
-                is_enabled=not (legacy.is_enabled if legacy else False),
+                user_id=user.id, service_type_id=type_id, is_enabled=True,
             )
             db.add(sub)
         db.commit()
@@ -671,15 +665,12 @@ async def send_reminders(bot: Bot, send_time: str | None = None):
                 continue
             recipients = db.execute(select(
                 TelegramBinding.telegram_id, User.email, User.full_name
-            ).join(User, User.id == TelegramBinding.user_id).join(
-                MailingSubscription,
-                MailingSubscription.user_id == User.id
-            ).outerjoin(TelegramServiceSubscription, and_(
+            ).join(User, User.id == TelegramBinding.user_id).join(TelegramServiceSubscription, and_(
                 TelegramServiceSubscription.user_id == User.id,
                 TelegramServiceSubscription.service_type_id == service.service_type_id
             )).where(
-                MailingSubscription.service_type_id == service.service_type_id,
-                func.coalesce(TelegramServiceSubscription.is_enabled, MailingSubscription.is_enabled).is_(True),
+                TelegramServiceSubscription.service_type_id == service.service_type_id,
+                TelegramServiceSubscription.is_enabled.is_(True),
                 User.is_active.is_(True),
             )).all()
             for telegram_id, email, full_name in recipients:

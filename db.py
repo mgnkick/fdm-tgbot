@@ -134,7 +134,7 @@ class MailingSubscription(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     service_type_id: Mapped[int] = mapped_column(ForeignKey("service_types.id"))
-    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
 
 class TelegramServiceSubscription(Base):
     __tablename__ = "telegram_service_subscriptions"
@@ -142,7 +142,7 @@ class TelegramServiceSubscription(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     service_type_id: Mapped[int] = mapped_column(ForeignKey("service_types.id", ondelete="CASCADE"), index=True)
-    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 class TelegramBinding(Base):
     __tablename__ = "telegram_bindings"
