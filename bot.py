@@ -635,45 +635,40 @@ def service_schedule(raw: str | None) -> list[dict]:
 
 
 async def send_reminders(bot: Bot, send_time: str | None = None):
-    now = datetime.now(ZoneInfo(settings.app_timezone))
-    today = now.date()
-    if send_time is None:
-        send_time = now.strftime("%H:%M")
-    try:
-        hour, minute = map(int, send_time.split(":"))
-        if not 0 <= hour <= 23 or not 0 <= minute <= 59:
-            raise ValueError
-        send_time = f"{hour:02d}:{minute:02d}"
-    except (ValueError, AttributeError):
-        raise ValueError("send_time должен быть в формате HH:MM")
-    send_key = hour * 100 + minute
+    """Send service reminders at each recipient's local scheduled time."""
     stats = {"matched": 0, "sent": 0, "failed": 0}
     with SessionLocal() as db:
         services = db.scalars(select(Service).where(
             Service.is_active.is_(True),
             Service.is_completed.is_(False),
-            Service.next_service_date >= today,
         )).all()
         for service in services:
-            days = (service.next_service_date - today).days
             schedule = service_schedule(service.reminder_schedule)
-            if not any(row["days_before"] == days and send_time in row["times"] for row in schedule):
-                continue
-            stats["matched"] += 1
             kind = db.get(ServiceType, service.service_type_id)
             if not kind:
                 continue
             recipients = db.execute(select(
-                TelegramBinding.telegram_id, User.email, User.full_name
+                TelegramBinding.telegram_id, User.email, User.full_name, User.timezone
             ).join(User, User.id == TelegramBinding.user_id).join(TelegramServiceSubscription, and_(
                 TelegramServiceSubscription.user_id == User.id,
                 TelegramServiceSubscription.service_type_id == service.service_type_id
             )).where(
-                TelegramServiceSubscription.service_type_id == service.service_type_id,
                 TelegramServiceSubscription.is_enabled.is_(True),
                 User.is_active.is_(True),
             )).all()
-            for telegram_id, email, full_name in recipients:
+            for telegram_id, email, full_name, timezone_name in recipients:
+                try:
+                    local_now = datetime.now(ZoneInfo(timezone_name or "Etc/GMT-5"))
+                except Exception:
+                    local_now = datetime.now(ZoneInfo("Etc/GMT-5"))
+                local_time = local_now.strftime("%H:%M")
+                if send_time is not None and local_time != send_time:
+                    continue
+                days = (service.next_service_date - local_now.date()).days
+                if days < 0 or not any(row["days_before"] == days and local_time in row["times"] for row in schedule):
+                    continue
+                stats["matched"] += 1
+                send_key = local_now.hour * 100 + local_now.minute
                 delivery = db.scalar(select(TelegramReminderDelivery).where(
                     TelegramReminderDelivery.service_id == service.id,
                     TelegramReminderDelivery.due_date == service.next_service_date,
@@ -681,15 +676,6 @@ async def send_reminders(bot: Bot, send_time: str | None = None):
                     TelegramReminderDelivery.send_hour == send_key,
                     TelegramReminderDelivery.telegram_id == telegram_id,
                 ))
-                if delivery is None and minute == 0:
-                    # Preserve the old hourly delivery key during the rollout.
-                    delivery = db.scalar(select(TelegramReminderDelivery).where(
-                        TelegramReminderDelivery.service_id == service.id,
-                        TelegramReminderDelivery.due_date == service.next_service_date,
-                        TelegramReminderDelivery.days_before == days,
-                        TelegramReminderDelivery.send_hour == hour,
-                        TelegramReminderDelivery.telegram_id == telegram_id,
-                    ))
                 if delivery and delivery.status == "sent":
                     continue
                 if delivery is None:
@@ -708,17 +694,18 @@ async def send_reminders(bot: Bot, send_time: str | None = None):
                     delivery.status = "sending"
                     delivery.error = ""
                     db.commit()
-                subject = (
+                text = (
                     f"🔔 <b>Напоминание о предстоящем обслуживании</b>\n\n"
                     f"Сервис: {escape(kind.name)}\n"
                     f"Организация: {escape(service.organization)}\n"
                     f"Действует до: <b>{service.next_service_date:%d.%m.%Y}</b>\n"
                     f"Осталось: {days} дн.\n"
                     f"Расположение: {escape(service.location or 'не указано')}\n"
-                    f"Ответственный: {escape(service.contact_name or 'не указан')}"
+                    f"Ответственный: {escape(service.contact_name or 'не указан')}\n"
+                    f"Время отправки: {local_time} (UTC{local_now.strftime('%z')})"
                 )
                 try:
-                    await bot.send_message(telegram_id, subject)
+                    await bot.send_message(telegram_id, text)
                     delivery.status = "sent"
                     delivery.sent_at = datetime.utcnow()
                     delivery.error = ""
@@ -729,7 +716,7 @@ async def send_reminders(bot: Bot, send_time: str | None = None):
                     stats["failed"] += 1
                     log.warning("Telegram reminder failed for %s: %s", telegram_id, exc)
                 db.commit()
-    log.info("Telegram reminders %s %s: %s", send_time, today, stats)
+    log.info("Telegram reminders per-user local schedule: %s", stats)
 
 async def main():
     init_bot_tables()
