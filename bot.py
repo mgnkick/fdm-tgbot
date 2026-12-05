@@ -23,7 +23,7 @@ from aiogram.types import (
     Message
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sqlalchemy import select, delete, or_, and_
+from sqlalchemy import select, delete, or_, and_, func
 from sqlalchemy.exc import IntegrityError
 
 from config import settings
@@ -40,6 +40,8 @@ logging.basicConfig(
 )
 log = logging.getLogger("freedom-fdm-bot")
 router = Router()
+LAST_REMINDER_RUN = None
+LAST_REMINDER_STATS = {"matched": 0, "sent": 0, "failed": 0}
 
 class LinkFlow(StatesGroup):
     waiting_email = State()
@@ -73,10 +75,12 @@ def main_menu(is_admin: bool = False) -> InlineKeyboardMarkup:
          InlineKeyboardButton(text="👥 Задачи групп", callback_data="tasks:group")],
         [InlineKeyboardButton(text="🌐 Общие задачи", callback_data="tasks:all")],
         [InlineKeyboardButton(text="✅ Завершённые задачи", callback_data="tasks:completed")],
+        [InlineKeyboardButton(text="📊 Моя сводка", callback_data="digest"), InlineKeyboardButton(text="❓ Почему нет уведомления?", callback_data="why")],
         [InlineKeyboardButton(text="🔔 Мои подписки", callback_data="subscriptions")],
         [InlineKeyboardButton(text="👤 Мой профиль", callback_data="profile")],
     ]
     if is_admin:
+        rows.append([InlineKeyboardButton(text="🩺 Состояние рассылок", callback_data="botstatus")])
         rows.append([InlineKeyboardButton(text="🛠 Управление в FDM", url=f"{settings.app_base_url.rstrip(chr(47))}/admin/users")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
