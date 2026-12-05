@@ -218,6 +218,14 @@ class ChatMessage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
+
+class ChatAttachment(Base):
+    __tablename__ = "chat_attachments"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    message_id: Mapped[int] = mapped_column(ForeignKey("chat_messages.id", ondelete="CASCADE"), index=True)
+    original_name: Mapped[str] = mapped_column(String(255))
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+
 class TelegramChatNotificationPreference(Base):
     __tablename__ = "telegram_chat_notification_preferences"
     __table_args__ = (UniqueConstraint("conversation_id", "user_id", name="uq_tg_chat_notification_user_room"),)
