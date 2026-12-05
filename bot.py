@@ -221,7 +221,7 @@ async def chats_command(message: Message):
     body = "💬 <b>Настройки уведомлений Messenger</b>\nВыберите диалоги для получения уведомлений в Telegram. По умолчанию всё выключено."
     if not conversations:
         body += "\n\nДоступных диалогов пока нет."
-    await message.answer(body, reply_markup=chat_notifications_keyboard(conversations, enabled_ids))
+    await message.answer(body, reply_markup=chat_notifications_keyboard(db, conversations, user.id, enabled_ids))
 
 
 @router.message(Command("unlink"))
@@ -608,10 +608,19 @@ async def subscription_toggle(callback: CallbackQuery):
 
 
 
-def chat_notifications_keyboard(conversations, enabled_ids: set[int]) -> InlineKeyboardMarkup:
+def chat_notifications_keyboard(db, conversations, user_id: int, enabled_ids: set[int]) -> InlineKeyboardMarkup:
     rows = []
     for conversation in conversations:
-        title = conversation.title or ("Общий чат компании" if conversation.kind == "general" else f"Диалог #{conversation.id}")
+        if conversation.pair_key == "company-general" or conversation.kind == "general":
+            title = conversation.title or "Общий чат компании"
+        elif conversation.kind == "group":
+            title = conversation.title or f"Группа #{conversation.id}"
+        else:
+            other = db.scalar(select(User).join(
+                ChatMember, ChatMember.user_id == User.id
+            ).where(ChatMember.conversation_id == conversation.id,
+                    ChatMember.user_id != user_id).limit(1))
+            title = (other.full_name or other.email) if other else f"Личный диалог #{conversation.id}"
         rows.append([InlineKeyboardButton(
             text=f"{'🟢' if conversation.id in enabled_ids else '⚪'} {title[:48]}",
             callback_data=f"chatnotify:{conversation.id}"
