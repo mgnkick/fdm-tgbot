@@ -27,6 +27,7 @@ from sqlalchemy import select, delete, or_, and_, func
 from sqlalchemy.exc import IntegrityError
 
 from config import settings
+from assistant_features import router as assistant_router
 from db import (
     SessionLocal, User, Service, ServiceType, TelegramServiceSubscription,
     TelegramBinding, TelegramLinkCode, TelegramReminderDelivery,
@@ -727,6 +728,7 @@ async def main():
     bot = Bot(token=settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
+    dp.include_router(assistant_router)
 
     # Telegram displays these commands in the persistent Menu button.
     await bot.set_my_commands([
@@ -734,6 +736,8 @@ async def main():
         BotCommand(command="menu", description="Открыть главное меню"),
         BotCommand(command="search", description="Найти организацию или сервис"),
         BotCommand(command="tasks", description="Открыть задачи"),
+        BotCommand(command="digest", description="Моя сводка по срокам"),
+        BotCommand(command="why", description="Диагностика уведомления"),
         BotCommand(command="unlink", description="Отвязать Telegram от аккаунта FDM"),
     ])
 
