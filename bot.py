@@ -33,7 +33,7 @@ from db import (
     TelegramBinding, TelegramLinkCode, TelegramReminderDelivery,
     init_bot_tables, get_linked_user, PersonalReminder, ReminderCategory,
     ReminderSubscription, UserGroup, UserGroupMembership,
-    ChatConversation, ChatMember, ChatMessage, TelegramChatNotificationPreference,
+    ChatConversation, ChatMember, ChatMessage, ChatAttachment, TelegramChatNotificationPreference,
     TelegramChatNotificationDelivery, TelegramChatNotificationCursor
 )
 
@@ -770,7 +770,8 @@ async def send_chat_message_notifications(bot: Bot):
             return
         for message in rows:
             conversation = db.get(ChatConversation, message.conversation_id)
-            if message.deleted_at is None and message.body.strip() and conversation:
+            attachments = db.scalars(select(ChatAttachment).where(ChatAttachment.message_id == message.id)).all()
+            if message.deleted_at is None and (message.body.strip() or attachments) and conversation:
                 members = db.scalars(select(ChatMember).where(
                     ChatMember.conversation_id == message.conversation_id,
                     ChatMember.user_id != (message.sender_id or -1)
@@ -811,12 +812,20 @@ async def send_chat_message_notifications(bot: Bot):
                     sender = db.get(User, message.sender_id) if message.sender_id else None
                     sender_name = (sender.full_name or sender.email) if sender else "Сотрудник"
                     room_title = conversation.title or ("Общий чат компании" if conversation.kind == "general" else "Личный диалог")
-                    snippet = message.body[:3000]
-                    if len(message.body) > 3000:
+                    snippet = message.body[:2500]
+                    if len(message.body) > 2500:
                         snippet += "…"
+                    attachment_lines = [
+                        f"📎 {escape(item.original_name)} ({item.size_bytes / 1024:.1f} КБ)"
+                        for item in attachments[:8]
+                    ]
+                    if len(attachments) > 8:
+                        attachment_lines.append(f"И ещё вложений: {len(attachments) - 8}")
+                    content_lines = [escape(snippet)] if snippet else []
+                    content_lines.extend(attachment_lines)
                     body = (
                         f"💬 <b>Freedom Messenger · {escape(room_title)}</b>\n"
-                        f"<b>{escape(sender_name)}</b>:\n{escape(snippet)}\n\n"
+                        f"<b>{escape(sender_name)}</b>:\n" + "\n".join(content_lines) + "\n\n"
                         f'<a href="{settings.app_base_url.rstrip(chr(47))}/chat">Открыть Messenger</a>'
                     )
                     try:
