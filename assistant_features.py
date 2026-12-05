@@ -118,7 +118,7 @@ async def why_service(callback: CallbackQuery):
 @router.callback_query(F.data == "botstatus")
 async def botstatus(callback: CallbackQuery):
     user = current_user(callback.from_user.id)
-    if not user or not user.is_admin:
+    if not user or not (user.is_admin or user.email.strip().lower() in settings.configured_admin_emails):
         await callback.answer("Только для администраторов.", show_alert=True)
         return
     since = datetime.utcnow() - timedelta(hours=24)
