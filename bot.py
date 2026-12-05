@@ -32,7 +32,9 @@ from db import (
     SessionLocal, User, Service, ServiceType, TelegramServiceSubscription,
     TelegramBinding, TelegramLinkCode, TelegramReminderDelivery,
     init_bot_tables, get_linked_user, PersonalReminder, ReminderCategory,
-    ReminderSubscription, UserGroup, UserGroupMembership
+    ReminderSubscription, UserGroup, UserGroupMembership,
+    ChatConversation, ChatMember, ChatMessage, TelegramChatNotificationPreference,
+    TelegramChatNotificationDelivery, TelegramChatNotificationCursor
 )
 
 logging.basicConfig(
@@ -78,6 +80,7 @@ def main_menu(is_admin: bool = False) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="✅ Завершённые задачи", callback_data="tasks:completed")],
         [InlineKeyboardButton(text="📊 Моя сводка", callback_data="digest"), InlineKeyboardButton(text="❓ Почему нет уведомления?", callback_data="why")],
         [InlineKeyboardButton(text="🔔 Мои подписки", callback_data="subscriptions")],
+        [InlineKeyboardButton(text="💬 Уведомления чатов", callback_data="chatnotify:list")],
         [InlineKeyboardButton(text="👤 Мой профиль", callback_data="profile")],
     ]
     if is_admin:
@@ -198,6 +201,28 @@ async def menu_command(message: Message):
         await message.answer("Сначала подключите аккаунт: /start")
         return
     await message.answer("Главное меню Freedom FDM:", reply_markup=main_menu(is_admin(user)))
+
+@router.message(Command("chats"))
+async def chats_command(message: Message):
+    user = get_user(message.from_user.id)
+    if not user:
+        await message.answer("Сначала подключите аккаунт: /start")
+        return
+    with SessionLocal() as db:
+        memberships = db.scalars(select(ChatMember).where(ChatMember.user_id == user.id)).all()
+        conversation_ids = [item.conversation_id for item in memberships]
+        conversations = db.scalars(select(ChatConversation).where(
+            ChatConversation.id.in_(conversation_ids)
+        ).order_by(ChatConversation.kind, ChatConversation.title, ChatConversation.id)).all() if conversation_ids else []
+        enabled_ids = set(db.scalars(select(TelegramChatNotificationPreference.conversation_id).where(
+            TelegramChatNotificationPreference.user_id == user.id,
+            TelegramChatNotificationPreference.is_enabled.is_(True)
+        )).all())
+    body = "💬 <b>Настройки уведомлений Messenger</b>\nВыберите диалоги для получения уведомлений в Telegram. По умолчанию всё выключено."
+    if not conversations:
+        body += "\n\nДоступных диалогов пока нет."
+    await message.answer(body, reply_markup=chat_notifications_keyboard(conversations, enabled_ids))
+
 
 @router.message(Command("unlink"))
 async def unlink_command(message: Message, state: FSMContext):
@@ -581,6 +606,85 @@ async def subscription_toggle(callback: CallbackQuery):
         db.commit()
     await subscriptions_callback(callback)
 
+
+
+def chat_notifications_keyboard(conversations, enabled_ids: set[int]) -> InlineKeyboardMarkup:
+    rows = []
+    for conversation in conversations:
+        title = conversation.title or ("Общий чат компании" if conversation.kind == "general" else f"Диалог #{conversation.id}")
+        rows.append([InlineKeyboardButton(
+            text=f"{'🟢' if conversation.id in enabled_ids else '⚪'} {title[:48]}",
+            callback_data=f"chatnotify:{conversation.id}"
+        )])
+    rows.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "chatnotify:list")
+async def chat_notifications_list(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Требуется привязка аккаунта.", show_alert=True)
+        return
+    with SessionLocal() as db:
+        memberships = db.scalars(select(ChatMember).where(ChatMember.user_id == user.id)).all()
+        conversation_ids = [item.conversation_id for item in memberships]
+        conversations = db.scalars(select(ChatConversation).where(
+            ChatConversation.id.in_(conversation_ids)
+        ).order_by(ChatConversation.kind, ChatConversation.title, ChatConversation.id)).all() if conversation_ids else []
+        enabled_ids = set(db.scalars(select(TelegramChatNotificationPreference.conversation_id).where(
+            TelegramChatNotificationPreference.user_id == user.id,
+            TelegramChatNotificationPreference.is_enabled.is_(True)
+        )).all())
+    body = (
+        "💬 <b>Уведомления Freedom Messenger в Telegram</b>\n"
+        "Включайте только те диалоги, сообщения из которых хотите получать в Telegram. "
+        "Настройка действует независимо от звука и push-уведомлений браузера. "
+        "Новые подписки по умолчанию выключены."
+    )
+    if not conversations:
+        body += "\n\nУ вас пока нет доступных диалогов Messenger."
+    await callback.message.edit_text(body, reply_markup=chat_notifications_keyboard(conversations, enabled_ids))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("chatnotify:"))
+async def chat_notification_toggle(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Требуется привязка аккаунта.", show_alert=True)
+        return
+    try:
+        conversation_id = int(callback.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректный диалог.", show_alert=True)
+        return
+    with SessionLocal() as db:
+        membership = db.scalar(select(ChatMember).where(
+            ChatMember.conversation_id == conversation_id,
+            ChatMember.user_id == user.id
+        ))
+        conversation = db.get(ChatConversation, conversation_id)
+        if not membership or not conversation:
+            await callback.answer("Диалог не найден или у вас нет доступа.", show_alert=True)
+            return
+        preference = db.scalar(select(TelegramChatNotificationPreference).where(
+            TelegramChatNotificationPreference.conversation_id == conversation_id,
+            TelegramChatNotificationPreference.user_id == user.id
+        ))
+        if preference:
+            preference.is_enabled = not preference.is_enabled
+        else:
+            preference = TelegramChatNotificationPreference(
+                conversation_id=conversation_id, user_id=user.id, is_enabled=True
+            )
+            db.add(preference)
+        enabled = preference.is_enabled
+        db.commit()
+    await callback.answer("Telegram-уведомления включены." if enabled else "Telegram-уведомления выключены.")
+    await chat_notifications_list(callback)
+
+
 @router.message(Command("search"))
 async def search_command(message: Message):
     user = get_user(message.from_user.id)
@@ -637,6 +741,89 @@ def service_schedule(raw: str | None) -> list[dict]:
         return valid or default
     except (ValueError, TypeError, KeyError, json.JSONDecodeError):
         return default
+
+
+
+
+async def send_chat_message_notifications(bot: Bot):
+    """Forward new FDM Messenger messages only to members who opted in per conversation."""
+    with SessionLocal() as db:
+        cursor = db.get(TelegramChatNotificationCursor, 1)
+        if cursor is None:
+            latest_id = db.scalar(select(func.max(ChatMessage.id))) or 0
+            db.add(TelegramChatNotificationCursor(id=1, last_message_id=latest_id))
+            db.commit()
+            log.info("Telegram Messenger notification cursor initialized at message %s", latest_id)
+            return
+        rows = db.scalars(select(ChatMessage).where(
+            ChatMessage.id > cursor.last_message_id
+        ).order_by(ChatMessage.id).limit(100)).all()
+        if not rows:
+            return
+        for message in rows:
+            conversation = db.get(ChatConversation, message.conversation_id)
+            if message.deleted_at is None and message.body.strip() and conversation:
+                members = db.scalars(select(ChatMember).where(
+                    ChatMember.conversation_id == message.conversation_id,
+                    ChatMember.user_id != (message.sender_id or -1)
+                )).all()
+                for member in members:
+                    preference = db.scalar(select(TelegramChatNotificationPreference).where(
+                        TelegramChatNotificationPreference.conversation_id == message.conversation_id,
+                        TelegramChatNotificationPreference.user_id == member.user_id,
+                        TelegramChatNotificationPreference.is_enabled.is_(True)
+                    ))
+                    if not preference:
+                        continue
+                    binding = db.scalar(select(TelegramBinding).where(TelegramBinding.user_id == member.user_id))
+                    recipient = db.get(User, member.user_id)
+                    if not binding or not recipient or not recipient.is_active:
+                        continue
+                    delivery = db.scalar(select(TelegramChatNotificationDelivery).where(
+                        TelegramChatNotificationDelivery.message_id == message.id,
+                        TelegramChatNotificationDelivery.user_id == member.user_id
+                    ))
+                    if delivery and delivery.status == "sent":
+                        continue
+                    if delivery is None:
+                        delivery = TelegramChatNotificationDelivery(
+                            message_id=message.id, user_id=member.user_id,
+                            telegram_id=binding.telegram_id, status="sending"
+                        )
+                        db.add(delivery)
+                        try:
+                            db.commit()
+                        except IntegrityError:
+                            db.rollback()
+                            continue
+                    else:
+                        delivery.status = "sending"
+                        delivery.error = ""
+                        db.commit()
+                    sender = db.get(User, message.sender_id) if message.sender_id else None
+                    sender_name = (sender.full_name or sender.email) if sender else "Сотрудник"
+                    room_title = conversation.title or ("Общий чат компании" if conversation.kind == "general" else "Личный диалог")
+                    snippet = message.body[:3000]
+                    if len(message.body) > 3000:
+                        snippet += "…"
+                    body = (
+                        f"💬 <b>Freedom Messenger · {escape(room_title)}</b>\n"
+                        f"<b>{escape(sender_name)}</b>:\n{escape(snippet)}\n\n"
+                        f'<a href="{settings.app_base_url.rstrip(chr(47))}/chat">Открыть Messenger</a>'
+                    )
+                    try:
+                        await bot.send_message(binding.telegram_id, body)
+                        delivery.status = "sent"
+                        delivery.error = ""
+                    except Exception as exc:
+                        delivery.status = "failed"
+                        delivery.error = str(exc)[:2000]
+                        log.warning("Messenger Telegram notification failed for user %s: %s", member.user_id, exc)
+                    delivery.sent_at = datetime.utcnow()
+                    db.commit()
+            cursor.last_message_id = message.id
+            cursor.updated_at = datetime.utcnow()
+            db.commit()
 
 
 async def send_reminders(bot: Bot, send_time: str | None = None):
@@ -738,10 +925,13 @@ async def main():
         BotCommand(command="tasks", description="Открыть задачи"),
         BotCommand(command="digest", description="Моя сводка по срокам"),
         BotCommand(command="why", description="Диагностика уведомления"),
+        BotCommand(command="chats", description="Настройки уведомлений чатов Messenger"),
         BotCommand(command="unlink", description="Отвязать Telegram от аккаунта FDM"),
     ])
 
     scheduler = AsyncIOScheduler(timezone=ZoneInfo(settings.app_timezone))
+    scheduler.add_job(send_chat_message_notifications, "interval", args=[bot], seconds=5,
+                      id="telegram-messenger-notifications", replace_existing=True, max_instances=1)
     scheduler.add_job(send_reminders, "cron", args=[bot], minute="*",
                       id="telegram-reminders-flexible", replace_existing=True, max_instances=1)
     scheduler.start()
