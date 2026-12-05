@@ -36,6 +36,7 @@ jobs:
           assert db.ChatConversation.__tablename__ == "chat_conversations"
           assert db.ChatMember.__tablename__ == "chat_members"
           assert db.ChatMessage.__tablename__ == "chat_messages"
+          assert db.ChatAttachment.__tablename__ == "chat_attachments"
           assert db.TelegramChatNotificationPreference.__tablename__ == "telegram_chat_notification_preferences"
           assert db.TelegramChatNotificationDelivery.__tablename__ == "telegram_chat_notification_deliveries"
           assert db.TelegramChatNotificationCursor.__tablename__ == "telegram_chat_notification_cursors"
