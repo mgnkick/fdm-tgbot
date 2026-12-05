@@ -21,13 +21,16 @@ jobs:
           DATABASE_URL: "postgresql+psycopg://user:password@localhost:5432/fdm"
         run: |
           python - <<'PY'
-          import config, db, bot, admin_cli
+          import config, db, bot, admin_cli, assistant_features
           parser = admin_cli.build_parser()
           choices = parser._subparsers._group_actions[0].choices
           for command in ("health", "subscribers", "check", "tasks", "remind", "say"):
               assert command in choices
           assert hasattr(bot, "tasks_callback")
           assert hasattr(bot, "task_detail_callback")
+          assert hasattr(assistant_features, "digest")
+          assert hasattr(assistant_features, "why_service")
+          assert hasattr(assistant_features, "botstatus")
           assert db.TelegramServiceSubscription.__tablename__ == "telegram_service_subscriptions"
           assert db.TelegramReminderDelivery.__tablename__ == "telegram_reminder_deliveries"
           assert "uq_telegram_user_type" in {constraint.name for constraint in db.TelegramServiceSubscription.__table__.constraints}
