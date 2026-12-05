@@ -681,7 +681,6 @@ async def chat_notification_toggle(callback: CallbackQuery):
             db.add(preference)
         enabled = preference.is_enabled
         db.commit()
-    await callback.answer("Telegram-уведомления включены." if enabled else "Telegram-уведомления выключены.")
     await chat_notifications_list(callback)
 
 
