@@ -193,6 +193,58 @@ class ManualNotificationDelivery(Base):
     error: Mapped[str] = mapped_column(Text, default="")
     sent_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
+
+
+# Read-only mappings of Freedom Messenger tables owned by the FDM web application.
+class ChatConversation(Base):
+    __tablename__ = "chat_conversations"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    title: Mapped[str] = mapped_column(String(160), default="")
+    pair_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+class ChatMember(Base):
+    __tablename__ = "chat_members"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("chat_conversations.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("chat_conversations.id", ondelete="CASCADE"), index=True)
+    sender_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+class TelegramChatNotificationPreference(Base):
+    __tablename__ = "telegram_chat_notification_preferences"
+    __table_args__ = (UniqueConstraint("conversation_id", "user_id", name="uq_tg_chat_notification_user_room"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("chat_conversations.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+class TelegramChatNotificationDelivery(Base):
+    __tablename__ = "telegram_chat_notification_deliveries"
+    __table_args__ = (UniqueConstraint("message_id", "user_id", name="uq_tg_chat_message_recipient"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    message_id: Mapped[int] = mapped_column(ForeignKey("chat_messages.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    telegram_id: Mapped[int] = mapped_column(BigInteger)
+    status: Mapped[str] = mapped_column(String(20), default="sent")
+    error: Mapped[str] = mapped_column(Text, default="")
+    sent_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+class TelegramChatNotificationCursor(Base):
+    __tablename__ = "telegram_chat_notification_cursors"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    last_message_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 def init_bot_tables() -> None:
     Base.metadata.create_all(
         bind=engine,
@@ -202,6 +254,9 @@ def init_bot_tables() -> None:
             TelegramReminderDelivery.__table__,
             TelegramServiceSubscription.__table__,
             ManualNotificationDelivery.__table__,
+            TelegramChatNotificationPreference.__table__,
+            TelegramChatNotificationDelivery.__table__,
+            TelegramChatNotificationCursor.__table__,
         ],
     )
 
