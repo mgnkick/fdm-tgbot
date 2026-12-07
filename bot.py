@@ -914,7 +914,12 @@ async def send_reminders(bot: Bot, send_time: str | None = None):
                     f"Время отправки: {local_time} (UTC{local_now.strftime('%z')})"
                 )
                 try:
-                    await bot.send_message(telegram_id, text)
+                    await bot.send_message(
+                        telegram_id, text,
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                            InlineKeyboardButton(text="Открыть карточку услуги", url=f"{settings.app_base_url.rstrip('/')}/services/{service.id}")
+                        ]])
+                    )
                     delivery.status = "sent"
                     delivery.sent_at = datetime.utcnow()
                     delivery.error = ""
