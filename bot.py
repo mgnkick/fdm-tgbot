@@ -50,6 +50,29 @@ class LinkFlow(StatesGroup):
     waiting_email = State()
     waiting_code = State()
 
+BOT_HELP_TEXT = (
+    "ℹ️ <b>Freedom FDM — Telegram-помощник</b>\n\n"
+    "Я помогаю сотрудникам работать с корпоративным порталом Фридом: "
+    "показываю обслуживание и сроки, открываю задачи, отправляю персональные сводки "
+    "и помогаю разобраться, почему не пришло уведомление. Я не заменяю сайт: "
+    "изменения карточек и административные операции выполняются в Freedom FDM.\n\n"
+    "<b>Что доступно:</b>\n"
+    "• Реестр сервисов: все, просроченные, ближайшие и завершённые.\n"
+    "• Карточки обслуживания с переходом на сайт.\n"
+    "• Мои задачи, групповые и общие задачи; просмотр и отметка выполнения.\n"
+    "• Личная сводка по просроченным и предстоящим срокам.\n"
+    "• Поиск организаций и сервисов.\n"
+    "• Настройка подписок на типы услуг и уведомлений чатов Messenger.\n"
+    "• Диагностика причин отсутствия уведомлений и просмотр профиля.\n\n"
+    "<b>Подключение:</b> отправьте /start, укажите email учётной записи FDM "
+    "и подтвердите одноразовый код, который придёт на почту.\n\n"
+    "<b>Команды:</b> /menu — меню, /search — поиск, /tasks — задачи, "
+    "/digest — сводка, /why — диагностика уведомления, /chats — настройки уведомлений чатов, "
+    "/unlink — отвязать Telegram.\n\n"
+    "Открыть портал: " + settings.app_base_url.rstrip("/") + "\n"
+    "Подробная помощь: /help"
+)
+
 def code_digest(telegram_id: int, code: str) -> str:
     return hashlib.sha256(f"{telegram_id}:{code}".encode("utf-8")).hexdigest()
 
@@ -82,6 +105,8 @@ def main_menu(is_admin: bool = False) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🔔 Мои подписки", callback_data="subscriptions")],
         [InlineKeyboardButton(text="💬 Уведомления чатов", callback_data="chatnotify:list")],
         [InlineKeyboardButton(text="👤 Мой профиль", callback_data="profile")],
+        [InlineKeyboardButton(text="ℹ️ Справка", callback_data="help")],
+        [InlineKeyboardButton(text="🌐 Открыть Freedom FDM", url=settings.app_base_url.rstrip("/"))],
     ]
     if is_admin:
         rows.append([InlineKeyboardButton(text="🩺 Состояние рассылок", callback_data="botstatus")])
@@ -182,17 +207,44 @@ async def start(message: Message, state: FSMContext):
     user = get_user(message.from_user.id)
     if user:
         await message.answer(
-            f"Здравствуйте, {escape(user.full_name or user.email)}!\n"
-            "Вы подключены к Freedom FDM.",
+            f"Здравствуйте, {escape(user.full_name or user.email)}!\n\n"
+            "Я — Telegram-помощник Freedom FDM. Помогаю следить за обслуживанием, сроками и задачами, "
+            "открывать карточки на сайте, получать сводки и настраивать уведомления.\n\n"
+            "Используйте кнопки меню или /help, чтобы посмотреть все возможности.",
             reply_markup=main_menu(is_admin(user)),
         )
         return
     await state.set_state(LinkFlow.waiting_email)
     await message.answer(
-        "Добро пожаловать в <b>Freedom FDM</b>.\n\n"
+        "Добро пожаловать в <b>Freedom FDM</b>!\n\n"
+        "Я — Telegram-помощник корпоративного портала Фридом. После подключения аккаунта "
+        "помогу отслеживать сроки обслуживания, открывать карточки, работать с задачами, "
+        "получать сводки и управлять подписками на уведомления.\n\n"
         "Для подключения укажите email, который зарегистрирован на сайте. "
-        "Я отправлю на него одноразовый код подтверждения."
+        "Я отправлю на него одноразовый код подтверждения. Подробности: /help"
     )
+
+@router.message(Command("help"))
+async def help_command(message: Message):
+    user = get_user(message.from_user.id)
+    if user:
+        await message.answer(BOT_HELP_TEXT, reply_markup=main_menu(is_admin(user)))
+    else:
+        await message.answer(
+            BOT_HELP_TEXT + "\n\nСначала подключите аккаунт: /start",
+            reply_markup=main_menu(False),
+        )
+
+
+@router.callback_query(F.data == "help")
+async def help_callback(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Сначала подключите аккаунт: /start", show_alert=True)
+        return
+    await callback.message.edit_text(BOT_HELP_TEXT, reply_markup=main_menu(is_admin(user)))
+    await callback.answer()
+
 
 @router.message(Command("menu"))
 async def menu_command(message: Message):
@@ -943,6 +995,7 @@ async def main():
     await bot.set_my_commands([
         BotCommand(command="start", description="Запустить бота / подключить аккаунт"),
         BotCommand(command="menu", description="Открыть главное меню"),
+        BotCommand(command="help", description="Возможности бота и справка"),
         BotCommand(command="search", description="Найти организацию или сервис"),
         BotCommand(command="tasks", description="Открыть задачи"),
         BotCommand(command="digest", description="Моя сводка по срокам"),
